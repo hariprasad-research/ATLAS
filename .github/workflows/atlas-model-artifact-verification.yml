@@ -1,0 +1,1460 @@
+name: ATLAS Model Artifact Verification (Read-Only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      preferred_repo:
+        description: "Hugging Face GGUF conversion repository to verify"
+        required: true
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - HuggingFaceTB/SmolLM2-360M-Instruct-GGUF
+          - bartowski/SmolLM2-360M-Instruct-GGUF
+
+permissions: {}
+
+jobs:
+  verify-model-artifact:
+    name: Verify SmolLM2-360M-Instruct Q4_K_M GGUF
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    env:
+      PREFERRED_REPO: ${{ inputs.preferred_repo }}
+      TMP_MODEL_DIR: ${{ runner.temp }}/atlas-model-verify
+
+    steps:
+      - name: Verify HF metadata, binary checksum, GGUF structure, and licensing
+        run: |
+          mkdir -p "$TMP_MODEL_DIR"
+          python3 - << 'PYEOF'
+          import bisect
+          import hashlib
+          import http.client
+          import json
+          import os
+          import re
+          import shutil
+          import socket
+          import struct
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          UPSTREAM_BASE_REPO = "HuggingFaceTB/SmolLM2-360M-Instruct"
+          FIRST_PARTY_GGUF_REPO = "HuggingFaceTB/SmolLM2-360M-Instruct-GGUF"
+          COMMUNITY_GGUF_REPO = "bartowski/SmolLM2-360M-Instruct-GGUF"
+          CANDIDATE_REPOS = [
+              FIRST_PARTY_GGUF_REPO,
+              COMMUNITY_GGUF_REPO,
+          ]
+          ALLOWED_INPUTS = {"auto", *CANDIDATE_REPOS}
+
+          # Historical ATLAS references (informational comparison only; never trusted as authoritative)
+          HISTORICAL_BYTES = 270590880
+          HISTORICAL_SHA256 = "2fa3f013dcdd7b99f9b237717fa0b12d75bbb89984cc1274be1471a465bac9c2"
+
+          # Reliability & safety limits
+          MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024  # 512 MiB cap for ~270 MB SmolLM2-360M Q4_K_M
+          MIN_FREE_DISK_MARGIN = 256 * 1024 * 1024  # 256 MiB headroom
+          DOWNLOAD_CHUNK_BYTES = 1024 * 1024
+          API_TIMEOUT_SEC = 30
+          DOWNLOAD_TIMEOUT_SEC = 180
+          TRANSIENT_HTTP_CODES = {408, 425, 429, 500, 502, 503, 504}
+
+          # GGUF safety bounds
+          MAX_KV_COUNT = 10_000
+          MAX_TENSOR_COUNT = 100_000
+          MAX_KEY_LEN = 4_096
+          MAX_STRING_LEN = 4 * 1024 * 1024
+          MAX_ARRAY_ELEMENTS = 512_000
+          MAX_ARRAY_DEPTH = 4
+          MAX_CAPTURED_ARRAY_ITEMS = 256
+          MAX_CAPTURED_STR_BYTES = 2 * 1024 * 1024
+          MAX_ALIGNMENT = 1_048_576
+          MAX_HEADER_TENSOR_DIMS = 8
+          MAX_VALIDATED_TENSOR_DIMS = 4
+          MAX_TENSOR_DIM_SIZE = 1_000_000_000
+          MAX_TENSOR_ELEMENTS = 2_000_000_000
+
+          GGUF_MAGIC = b"GGUF"
+          GGUF_SUPPORTED_VERSIONS = {2, 3}
+          GGUF_SCALARS = {
+              0: ("B", 1),   # UINT8
+              1: ("b", 1),   # INT8
+              2: ("H", 2),   # UINT16
+              3: ("h", 2),   # INT16
+              4: ("I", 4),   # UINT32
+              5: ("i", 4),   # INT32
+              6: ("f", 4),   # FLOAT32
+              7: ("B", 1),   # BOOL
+              10: ("Q", 8),  # UINT64
+              11: ("q", 8),  # INT64
+              12: ("d", 8),  # FLOAT64
+          }
+          GGUF_TYPE_STRING = 8
+          GGUF_TYPE_ARRAY = 9
+
+          # Verified against ggml-org/llama.cpp (ggml/src/ggml-common.h, ggml/src/ggml.c, gguf-py/gguf/constants.py)
+          # Format: ggml_type_id -> (name, blck_size_elements, type_size_bytes)
+          # Deprecated IDs 4 (Q4_2) and 5 (Q4_3) are intentionally omitted.
+          GGML_TYPE_SPECS = {
+              0: ("F32", 1, 4),
+              1: ("F16", 1, 2),
+              2: ("Q4_0", 32, 18),
+              3: ("Q4_1", 32, 20),
+              6: ("Q5_0", 32, 22),
+              7: ("Q5_1", 32, 24),
+              8: ("Q8_0", 32, 34),
+              9: ("Q8_1", 32, 36),       # ggml_half d + ggml_half s + int8_t qs[32]
+              10: ("Q2_K", 256, 84),
+              11: ("Q3_K", 256, 110),
+              12: ("Q4_K", 256, 144),
+              13: ("Q5_K", 256, 176),
+              14: ("Q6_K", 256, 210),
+              15: ("Q8_K", 256, 292),
+              16: ("IQ2_XXS", 256, 66),
+              17: ("IQ2_XS", 256, 74),
+              18: ("IQ3_XXS", 256, 98),
+              19: ("IQ1_S", 256, 50),
+              20: ("IQ4_NL", 32, 18),
+              21: ("IQ3_S", 256, 110),
+              22: ("IQ2_S", 256, 82),
+              23: ("IQ4_XS", 256, 136),
+              24: ("I8", 1, 1),
+              25: ("I16", 1, 2),
+              26: ("I32", 1, 4),
+              27: ("I64", 1, 8),
+              28: ("F64", 1, 8),
+              29: ("IQ1_M", 256, 56),
+              30: ("BF16", 1, 2),
+          }
+
+          # Explicit licence policy (no model-family substring matching)
+          ALLOWED_LICENSES = {"apache-2.0"}
+          INCOMPATIBLE_LICENSES = {
+              "cc-by-nc-1.0",
+              "cc-by-nc-2.0",
+              "cc-by-nc-2.5",
+              "cc-by-nc-3.0",
+              "cc-by-nc-4.0",
+              "cc-by-nc-nd-3.0",
+              "cc-by-nc-nd-4.0",
+              "cc-by-nc-sa-3.0",
+              "cc-by-nc-sa-4.0",
+              "gpl",
+              "gpl-2.0",
+              "gpl-3.0",
+              "agpl-3.0",
+              "lgpl-2.1",
+              "lgpl-3.0",
+              "noncommercial",
+              "proprietary",
+          }
+
+          SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+          SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+          LFS_OID_RE = re.compile(r"^(?:sha256:)?([0-9a-fA-F]{64})$")
+          Q4_K_M_NAME_RE = re.compile(r"(?i)(?:^|[-_.])q4_k_m(?:[-_.]|\.gguf$)")
+          SPLIT_SHARD_RE = re.compile(r"(?i)-\d{5}-of-\d{5}\.gguf$")
+          CONVERSION_TOOL_RE = re.compile(
+              r"(?i)(?:llama\.cpp|llama-quantize|convert_hf_to_gguf|convert-hf-to-gguf|gguf-py)"
+          )
+
+          class ArtifactVerificationError(Exception):
+              pass
+
+          class TransientVerificationError(Exception):
+              pass
+
+          class HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  parsed = urllib.parse.urlparse(newurl)
+                  if parsed.scheme.lower() != "https":
+                      raise ArtifactVerificationError(
+                          f"Rejected non-HTTPS redirect target scheme: {parsed.scheme!r}"
+                      )
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+          OPENER = urllib.request.build_opener(HttpsOnlyRedirectHandler())
+
+          def sanitize_md(value, max_len=180):
+              if value is None:
+                  return "N/A"
+              text = str(value)
+              text = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
+              text = re.sub(r"\s+", " ", text).strip()
+              if len(text) > max_len:
+                  text = text[: max_len - 3] + "..."
+              for ch in ("\\", "`", "*", "_", "{", "}", "[", "]", "(", ")", "#", "+", "-", "!", "|", "<", ">", "&"):
+                  text = text.replace(ch, "\\" + ch)
+              return text if text else "N/A"
+
+          def sanitize_log(value, max_len=240):
+              text = re.sub(r"[\r\n\x00-\x1f\x7f]+", " ", str(value))
+              text = text.replace("::", ": :")
+              return text[:max_len]
+
+          def validate_https_url(url):
+              parsed = urllib.parse.urlparse(url)
+              if parsed.scheme.lower() != "https" or not parsed.netloc:
+                  raise ArtifactVerificationError("Invalid HTTPS URL")
+              return url
+
+          def classify_http_error(err, url, action_label):
+              if err.code in TRANSIENT_HTTP_CODES:
+                  return TransientVerificationError(
+                      f"Transient HTTP {err.code} during {action_label} ({url}): {err.reason}"
+                  )
+              return ArtifactVerificationError(
+                  f"HTTP {err.code} during {action_label} ({url}): {err.reason}"
+              )
+
+          def http_get_bytes(url, timeout=API_TIMEOUT_SEC, max_bytes=4 * 1024 * 1024):
+              validate_https_url(url)
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "User-Agent": "ATLAS-Model-Verifier/1.0",
+                      "Accept": "application/json, text/plain;q=0.9, */*;q=0.1",
+                  },
+              )
+              try:
+                  with OPENER.open(req, timeout=timeout) as resp:
+                      status = getattr(resp, "status", 200)
+                      if status in TRANSIENT_HTTP_CODES:
+                          raise TransientVerificationError(f"Transient HTTP {status} from {url}")
+                      if status != 200:
+                          raise ArtifactVerificationError(f"HTTP {status} from {url}")
+                      cl = resp.headers.get("Content-Length")
+                      if cl is not None:
+                          try:
+                              if int(cl) > max_bytes:
+                                  raise ArtifactVerificationError(f"Response exceeds cap ({cl} > {max_bytes})")
+                          except ValueError:
+                              pass
+                      chunks = []
+                      total = 0
+                      while True:
+                          buf = resp.read(65536)
+                          if not buf:
+                              break
+                          total += len(buf)
+                          if total > max_bytes:
+                              raise ArtifactVerificationError(f"Response stream exceeded {max_bytes} bytes")
+                          chunks.append(buf)
+                      return b"".join(chunks)
+              except urllib.error.HTTPError as e:
+                  raise classify_http_error(e, url, "API/metadata fetch") from e
+              except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError, http.client.HTTPException) as e:
+                  raise TransientVerificationError(f"Transient network error requesting {url}: {e}") from e
+
+          def http_get_prefix(url, prefix_bytes=4096, timeout=API_TIMEOUT_SEC):
+              validate_https_url(url)
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "User-Agent": "ATLAS-Model-Verifier/1.0",
+                      "Accept": "text/plain, */*;q=0.1",
+                  },
+              )
+              try:
+                  with OPENER.open(req, timeout=timeout) as resp:
+                      status = getattr(resp, "status", 200)
+                      if status != 200:
+                          return None, False, f"HTTP {status}"
+                      data = resp.read(prefix_bytes + 1)
+                      truncated = len(data) > prefix_bytes
+                      return data[:prefix_bytes], truncated, "OK"
+              except urllib.error.HTTPError as e:
+                  return None, False, f"HTTP {e.code}: {e.reason}"
+              except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError, http.client.HTTPException) as e:
+                  return None, False, f"Transient network error: {e}"
+
+          def http_get_json(url):
+              raw = http_get_bytes(url, max_bytes=8 * 1024 * 1024)
+              try:
+                  return json.loads(raw.decode("utf-8"))
+              except Exception as e:
+                  raise ArtifactVerificationError(f"Invalid JSON from {url}: {e}") from e
+
+          def normalize_sha256(raw_value, source_label):
+              if raw_value is None:
+                  return None
+              if not isinstance(raw_value, str):
+                  raise ArtifactVerificationError(f"Malformed checksum in {source_label}: non-string value")
+              cleaned = raw_value.strip()
+              if not cleaned:
+                  raise ArtifactVerificationError(f"Malformed checksum in {source_label}: empty string")
+              m = LFS_OID_RE.fullmatch(cleaned)
+              if not m:
+                  raise ArtifactVerificationError(
+                      f"Malformed checksum in {source_label}: expected sha256:<64hex> or <64hex>"
+                  )
+              return m.group(1).lower()
+
+          def normalize_size(raw_value, source_label):
+              if raw_value is None:
+                  return None
+              if isinstance(raw_value, bool) or not isinstance(raw_value, (int, str)):
+                  raise ArtifactVerificationError(f"Malformed size metadata in {source_label}")
+              try:
+                  val = int(raw_value)
+              except (TypeError, ValueError) as e:
+                  raise ArtifactVerificationError(f"Non-integer size metadata in {source_label}") from e
+              if val <= 0:
+                  raise ArtifactVerificationError(f"Non-positive size metadata in {source_label}: {val}")
+              return val
+
+          def parse_yaml_frontmatter(readme_text):
+              lines = readme_text.splitlines()
+              if not lines or lines[0].strip() != "---":
+                  return {}, readme_text
+              end_idx = None
+              for i in range(1, min(len(lines), 250)):
+                  if lines[i].strip() == "---":
+                      end_idx = i
+                      break
+              if end_idx is None:
+                  return {}, readme_text
+
+              fm = {}
+              current_key = None
+              for raw_line in lines[1:end_idx]:
+                  if not raw_line.strip() or raw_line.strip().startswith("#"):
+                      continue
+                  if re.match(r"^\s*-\s+", raw_line) and current_key is not None:
+                      item = re.sub(r"^\s*-\s+", "", raw_line).strip().strip("'\"")
+                      existing = fm.get(current_key)
+                      if isinstance(existing, list):
+                          existing.append(item)
+                      elif existing is None or existing == "":
+                          fm[current_key] = [item]
+                      else:
+                          fm[current_key] = [existing, item]
+                      continue
+                  m = re.match(r"^([A-Za-z0-9_.-]+)\s*:\s*(.*)$", raw_line)
+                  if m:
+                      current_key = m.group(1)
+                      val = m.group(2).strip()
+                      if val.startswith("[") and val.endswith("]"):
+                          items = [x.strip().strip("'\"") for x in val[1:-1].split(",") if x.strip()]
+                          fm[current_key] = items
+                      elif val == "":
+                          fm[current_key] = []
+                      else:
+                          fm[current_key] = val.strip("'\"")
+                  else:
+                      current_key = None
+              body = "\n".join(lines[end_idx + 1 :])
+              return fm, body
+
+          def extract_license_values(card_data, tags, frontmatter):
+              found = []
+              for source in (card_data or {}, frontmatter or {}):
+                  lic = source.get("license")
+                  if isinstance(lic, str) and lic.strip():
+                      found.append(lic.strip().lower())
+                  elif isinstance(lic, list):
+                      for x in lic:
+                          if isinstance(x, str) and x.strip():
+                              found.append(x.strip().lower())
+                  lic_name = source.get("license_name")
+                  if isinstance(lic_name, str) and lic_name.strip():
+                      found.append(lic_name.strip().lower())
+              for tag in tags or []:
+                  if isinstance(tag, str) and tag.lower().startswith("license:"):
+                      val = tag.split(":", 1)[1].strip().lower()
+                      if val:
+                          found.append(val)
+              deduped = []
+              for item in found:
+                  if item not in deduped:
+                      deduped.append(item)
+              return deduped
+
+          def extract_base_models(card_data, tags, frontmatter):
+              found = []
+              for source in (card_data or {}, frontmatter or {}):
+                  bm = source.get("base_model")
+                  if isinstance(bm, str) and bm.strip():
+                      found.append(bm.strip())
+                  elif isinstance(bm, list):
+                      for x in bm:
+                          if isinstance(x, str) and x.strip():
+                              found.append(x.strip())
+              for tag in tags or []:
+                  if isinstance(tag, str) and tag.lower().startswith("base_model:"):
+                      val = tag.split(":", 1)[1].strip()
+                      if val.startswith("quantized:"):
+                          val = val.split(":", 1)[1].strip()
+                      if val:
+                          found.append(val)
+              deduped = []
+              for item in found:
+                  if item not in deduped:
+                      deduped.append(item)
+              return deduped
+
+          def evaluate_conversion_provenance(meta):
+              card_data = meta["rev_meta"].get("cardData") or {}
+              fm = meta["readme_frontmatter"] or {}
+              tags = meta["rev_meta"].get("tags") or []
+              body = meta["readme_body"] or ""
+
+              evidence = []
+              if any(isinstance(t, str) and t.lower().startswith("base_model:quantized:") for t in tags):
+                  evidence.append("HF base_model:quantized tag")
+              for src in (card_data, fm):
+                  if str(src.get("base_model_relation", "")).strip().lower() == "quantized":
+                      evidence.append("cardData base_model_relation=quantized")
+                  for k in ("quantized_by", "quantizer"):
+                      if isinstance(src.get(k), str) and src.get(k).strip():
+                          evidence.append(f"metadata {k}={src.get(k).strip()}")
+              tool_matches = sorted(set(m.lower() for m in CONVERSION_TOOL_RE.findall(body)))
+              if tool_matches:
+                  evidence.append(f"README tool references: {', '.join(tool_matches)}")
+
+              deduped = []
+              for e in evidence:
+                  if e not in deduped:
+                      deduped.append(e)
+              return {
+                  "has_provenance": bool(meta["readme_fetched"] and deduped),
+                  "evidence": deduped,
+              }
+
+          def classify_license_set(licenses, role_label):
+              if not licenses:
+                  return (
+                      "INCOMPLETE",
+                      f"{role_label} licence metadata is missing (not inferred from any other repository)",
+                  )
+              incompatible = [x for x in licenses if x in INCOMPATIBLE_LICENSES]
+              if incompatible:
+                  return (
+                      "FAIL",
+                      f"{role_label} declares explicitly incompatible licence IDs: {incompatible}",
+                  )
+              non_allowed = [x for x in licenses if x not in ALLOWED_LICENSES]
+              if non_allowed:
+                  return (
+                      "INCOMPLETE",
+                      f"{role_label} licence identifiers are ambiguous or unapproved under Apache-2.0 policy: {non_allowed}",
+                  )
+              return ("PASS", None)
+
+          def inspect_repo_metadata(repo):
+              encoded_repo = "/".join(urllib.parse.quote(p, safe="") for p in repo.split("/"))
+              base_meta = http_get_json(f"https://huggingface.co/api/models/{encoded_repo}")
+              commit_sha = str(base_meta.get("sha", "")).strip().lower()
+              if not SHA40_RE.fullmatch(commit_sha):
+                  raise ArtifactVerificationError(
+                      f"Repository {repo} did not return a valid 40-char commit SHA"
+                  )
+
+              rev_meta = http_get_json(
+                  f"https://huggingface.co/api/models/{encoded_repo}/revision/{commit_sha}?blobs=true"
+              )
+              tree_entries = http_get_json(
+                  f"https://huggingface.co/api/models/{encoded_repo}/tree/{commit_sha}"
+              )
+              if not isinstance(tree_entries, list):
+                  tree_entries = []
+
+              readme_text = ""
+              readme_fetched = False
+              readme_error = None
+              try:
+                  readme_bytes = http_get_bytes(
+                      f"https://huggingface.co/{encoded_repo}/raw/{commit_sha}/README.md",
+                      max_bytes=1024 * 1024,
+                  )
+                  readme_text = readme_bytes.decode("utf-8", errors="replace")
+                  readme_fetched = True
+              except (ArtifactVerificationError, TransientVerificationError) as e:
+                  readme_fetched = False
+                  readme_error = str(e)
+
+              fm, body = parse_yaml_frontmatter(readme_text) if readme_fetched else ({}, "")
+              siblings = rev_meta.get("siblings") or []
+              tree_by_path = {
+                  entry.get("path"): entry
+                  for entry in tree_entries
+                  if isinstance(entry, dict) and entry.get("path")
+              }
+
+              gguf_files = []
+              q4_candidates = []
+              for sib in siblings:
+                  if not isinstance(sib, dict):
+                      continue
+                  fname = sib.get("rfilename")
+                  if not isinstance(fname, str) or not fname.lower().endswith(".gguf"):
+                      continue
+                  gguf_files.append(fname)
+                  if Q4_K_M_NAME_RE.search(fname) and not SPLIT_SHARD_RE.search(fname):
+                      q4_candidates.append(fname)
+
+              return {
+                  "repo": repo,
+                  "encoded_repo": encoded_repo,
+                  "commit_sha": commit_sha,
+                  "rev_meta": rev_meta,
+                  "tree_by_path": tree_by_path,
+                  "gguf_files": gguf_files,
+                  "q4_candidates": q4_candidates,
+                  "readme_fetched": readme_fetched,
+                  "readme_error": readme_error,
+                  "readme_frontmatter": fm,
+                  "readme_body": body,
+                  "licenses": extract_license_values(rev_meta.get("cardData"), rev_meta.get("tags"), fm),
+                  "base_models": extract_base_models(rev_meta.get("cardData"), rev_meta.get("tags"), fm),
+              }
+
+          def inspect_raw_lfs_pointer(encoded_repo, commit_sha, filename):
+              url = f"https://huggingface.co/{encoded_repo}/raw/{commit_sha}/{urllib.parse.quote(filename)}"
+              prefix, truncated, fetch_status = http_get_prefix(url, prefix_bytes=4096)
+              if prefix is None:
+                  return {
+                      "available": False,
+                      "status": f"Unavailable ({fetch_status})",
+                      "oid": None,
+                      "size": None,
+                  }
+              if prefix.startswith(b"GGUF") or b"\x00" in prefix or truncated:
+                  return {
+                      "available": False,
+                      "status": "Unavailable (raw endpoint served binary/non-pointer payload)",
+                      "oid": None,
+                      "size": None,
+                  }
+              try:
+                  text = prefix.decode("utf-8", errors="strict")
+              except UnicodeDecodeError:
+                  return {
+                      "available": False,
+                      "status": "Unavailable (raw endpoint returned non-UTF-8 binary data)",
+                      "oid": None,
+                      "size": None,
+                  }
+              if not text.startswith("version https://git-lfs.github.com/spec/v1"):
+                  return {
+                      "available": False,
+                      "status": "Unavailable (raw endpoint did not return a Git LFS v1 pointer)",
+                      "oid": None,
+                      "size": None,
+                  }
+              ptr_oid = None
+              ptr_size = None
+              for line in text.splitlines():
+                  line = line.strip()
+                  if line.startswith("oid "):
+                      ptr_oid = normalize_sha256(line[4:].strip(), "raw LFS pointer oid")
+                  elif line.startswith("size "):
+                      ptr_size = normalize_size(line[5:].strip(), "raw LFS pointer size")
+              return {
+                  "available": True,
+                  "status": "Retrieved (Git LFS v1 pointer)",
+                  "oid": ptr_oid,
+                  "size": ptr_size,
+              }
+
+          def download_verified_stream(url, dest_path, expected_size):
+              validate_https_url(url)
+              req = urllib.request.Request(url, headers={"User-Agent": "ATLAS-Model-Verifier/1.0"})
+              hasher = hashlib.sha256()
+              bytes_written = 0
+              try:
+                  with OPENER.open(req, timeout=DOWNLOAD_TIMEOUT_SEC) as resp:
+                      status = getattr(resp, "status", 200)
+                      if status in TRANSIENT_HTTP_CODES:
+                          raise TransientVerificationError(f"Download returned transient HTTP {status}")
+                      if status != 200:
+                          raise ArtifactVerificationError(f"Download returned HTTP {status}")
+                      cl_header = resp.headers.get("Content-Length")
+                      if cl_header is not None:
+                          cl_val = normalize_size(cl_header, "HTTP Content-Length")
+                          if cl_val > MAX_DOWNLOAD_BYTES:
+                              raise ArtifactVerificationError(
+                                  f"Content-Length {cl_val} exceeds MAX_DOWNLOAD_BYTES ({MAX_DOWNLOAD_BYTES})"
+                              )
+                          if expected_size is not None and cl_val != expected_size:
+                              raise ArtifactVerificationError(
+                                  f"HTTP Content-Length ({cl_val}) disagrees with expected size ({expected_size})"
+                              )
+                      with open(dest_path, "wb") as out_f:
+                          while True:
+                              chunk = resp.read(DOWNLOAD_CHUNK_BYTES)
+                              if not chunk:
+                                  break
+                              bytes_written += len(chunk)
+                              if bytes_written > MAX_DOWNLOAD_BYTES:
+                                  raise ArtifactVerificationError(
+                                      f"Download exceeded MAX_DOWNLOAD_BYTES ({MAX_DOWNLOAD_BYTES})"
+                                  )
+                              hasher.update(chunk)
+                              out_f.write(chunk)
+              except urllib.error.HTTPError as e:
+                  raise classify_http_error(e, url, "binary download") from e
+              except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError, http.client.HTTPException) as e:
+                  raise TransientVerificationError(f"Transient network error during download: {e}") from e
+
+              actual_disk_size = os.path.getsize(dest_path)
+              if actual_disk_size != bytes_written:
+                  raise ArtifactVerificationError(
+                      f"Written byte mismatch: streamed={bytes_written}, on_disk={actual_disk_size}"
+                  )
+              return bytes_written, hasher.hexdigest().lower()
+
+          def read_exact_bounded(f, n, file_size, context):
+              if n < 0:
+                  raise ArtifactVerificationError(f"Negative read length in {context}: {n}")
+              pos = f.tell()
+              if pos + n > file_size:
+                  raise ArtifactVerificationError(
+                      f"Truncated GGUF metadata in {context}: need {n} bytes at offset {pos}, file_size={file_size}"
+                  )
+              data = f.read(n)
+              if len(data) != n:
+                  raise ArtifactVerificationError(f"Short read in {context}: expected {n}, got {len(data)}")
+              return data
+
+          def read_gguf_string(f, file_size, max_len, capture, context):
+              (slen,) = struct.unpack("<Q", read_exact_bounded(f, 8, file_size, f"{context} length"))
+              if slen > max_len:
+                  raise ArtifactVerificationError(
+                      f"GGUF string length {slen} exceeds bound {max_len} in {context}"
+                  )
+              pos = f.tell()
+              if pos + slen > file_size:
+                  raise ArtifactVerificationError(
+                      f"Truncated GGUF string in {context}: need {slen} bytes at {pos}, file_size={file_size}"
+                  )
+              if not capture:
+                  f.seek(slen, os.SEEK_CUR)
+                  return None, slen
+              raw = read_exact_bounded(f, slen, file_size, f"{context} payload")
+              try:
+                  return raw.decode("utf-8", errors="strict"), slen
+              except UnicodeDecodeError as e:
+                  raise ArtifactVerificationError(f"Invalid UTF-8 in {context}: {e}") from e
+
+          def skip_or_read_gguf_value(f, vtype, file_size, capture, depth, key_name):
+              if vtype in GGUF_SCALARS:
+                  fmt, size = GGUF_SCALARS[vtype]
+                  raw = read_exact_bounded(f, size, file_size, f"scalar {key_name}")
+                  val = struct.unpack(f"<{fmt}", raw)[0]
+                  if vtype == 7:
+                      if val not in (0, 1):
+                          raise ArtifactVerificationError(f"Invalid GGUF bool value {val} for {key_name}")
+                      val = bool(val)
+                  return val if capture else None
+
+              if vtype == GGUF_TYPE_STRING:
+                  limit = MAX_CAPTURED_STR_BYTES if capture else MAX_STRING_LEN
+                  text, _ = read_gguf_string(f, file_size, limit, capture, f"string {key_name}")
+                  return text
+
+              if vtype == GGUF_TYPE_ARRAY:
+                  if depth >= MAX_ARRAY_DEPTH:
+                      raise ArtifactVerificationError(
+                          f"GGUF array nesting depth exceeded {MAX_ARRAY_DEPTH} at {key_name}"
+                      )
+                  elem_type, count = struct.unpack(
+                      "<IQ", read_exact_bounded(f, 12, file_size, f"array header {key_name}")
+                  )
+                  if count > MAX_ARRAY_ELEMENTS:
+                      raise ArtifactVerificationError(
+                          f"GGUF array count {count} exceeds bound {MAX_ARRAY_ELEMENTS} at {key_name}"
+                      )
+                  if elem_type in GGUF_SCALARS:
+                      fmt, elem_size = GGUF_SCALARS[elem_type]
+                      total_bytes = count * elem_size
+                      pos = f.tell()
+                      if pos + total_bytes > file_size:
+                          raise ArtifactVerificationError(
+                              f"Truncated GGUF scalar array at {key_name}: need {total_bytes} bytes at {pos}"
+                          )
+                      if capture and count <= MAX_CAPTURED_ARRAY_ITEMS:
+                          items = []
+                          for _ in range(count):
+                              raw = read_exact_bounded(f, elem_size, file_size, f"array item {key_name}")
+                              val = struct.unpack(f"<{fmt}", raw)[0]
+                              if elem_type == 7:
+                                  if val not in (0, 1):
+                                      raise ArtifactVerificationError(f"Invalid GGUF array bool {val} at {key_name}")
+                                  val = bool(val)
+                              items.append(val)
+                          return items
+                      f.seek(total_bytes, os.SEEK_CUR)
+                      return None
+
+                  if elem_type == GGUF_TYPE_STRING:
+                      if capture and count <= MAX_CAPTURED_ARRAY_ITEMS:
+                          items = []
+                          total_captured = 0
+                          for idx in range(count):
+                              s_val, s_len = read_gguf_string(
+                                  f,
+                                  file_size,
+                                  MAX_CAPTURED_STR_BYTES,
+                                  True,
+                                  f"{key_name}[{idx}]",
+                              )
+                              total_captured += s_len
+                              if total_captured > MAX_CAPTURED_STR_BYTES:
+                                  raise ArtifactVerificationError(
+                                      f"Captured string array exceeded {MAX_CAPTURED_STR_BYTES} bytes at {key_name}"
+                                  )
+                              items.append(s_val)
+                          return items
+                      for idx in range(count):
+                          read_gguf_string(
+                              f,
+                              file_size,
+                              MAX_STRING_LEN,
+                              False,
+                              f"{key_name}[{idx}]",
+                          )
+                      return None
+
+                  if elem_type == GGUF_TYPE_ARRAY:
+                      if count > 10_000:
+                          raise ArtifactVerificationError(f"Nested GGUF array count {count} too large at {key_name}")
+                      for idx in range(count):
+                          skip_or_read_gguf_value(
+                              f, elem_type, file_size, False, depth + 1, f"{key_name}[{idx}]"
+                          )
+                      return None
+
+                  raise ArtifactVerificationError(f"Unsupported GGUF array element type {elem_type} at {key_name}")
+
+              raise ArtifactVerificationError(f"Unknown GGUF metadata value type {vtype} at {key_name}")
+
+          def inspect_gguf_file(path):
+              file_size = os.path.getsize(path)
+              if file_size < 24:
+                  raise ArtifactVerificationError(f"GGUF file too small ({file_size} bytes)")
+
+              captured_keys = {
+                  "general.alignment",
+                  "general.architecture",
+                  "general.name",
+                  "general.file_type",
+                  "general.quantization_version",
+                  "general.license",
+                  "general.license.name",
+                  "general.license.link",
+                  "general.url",
+                  "general.repo_url",
+                  "llama.context_length",
+                  "tokenizer.chat_template",
+                  "tokenizer.ggml.model",
+              }
+
+              with open(path, "rb") as f:
+                  magic = read_exact_bounded(f, 4, file_size, "GGUF magic")
+                  if magic != GGUF_MAGIC:
+                      raise ArtifactVerificationError(f"Invalid GGUF magic: {magic!r}")
+                  (version,) = struct.unpack("<I", read_exact_bounded(f, 4, file_size, "GGUF version"))
+                  if version not in GGUF_SUPPORTED_VERSIONS:
+                      raise ArtifactVerificationError(
+                          f"Unsupported GGUF version {version} (expected 2 or 3)"
+                      )
+                  tensor_count, kv_count = struct.unpack(
+                      "<QQ", read_exact_bounded(f, 16, file_size, "GGUF counts")
+                  )
+                  if tensor_count == 0:
+                      raise ArtifactVerificationError("Invalid GGUF model: tensor_count is 0")
+                  if tensor_count > MAX_TENSOR_COUNT:
+                      raise ArtifactVerificationError(
+                          f"GGUF tensor_count {tensor_count} exceeds bound {MAX_TENSOR_COUNT}"
+                      )
+                  if kv_count > MAX_KV_COUNT:
+                      raise ArtifactVerificationError(
+                          f"GGUF kv_count {kv_count} exceeds bound {MAX_KV_COUNT}"
+                      )
+
+                  kv = {}
+                  for idx in range(kv_count):
+                      key, _ = read_gguf_string(f, file_size, MAX_KEY_LEN, True, f"kv_key[{idx}]")
+                      (vtype,) = struct.unpack(
+                          "<I", read_exact_bounded(f, 4, file_size, f"kv_type[{key}]")
+                      )
+                      should_capture = key in captured_keys or key.endswith(".context_length")
+                      val = skip_or_read_gguf_value(f, vtype, file_size, should_capture, 0, key)
+                      if should_capture:
+                          kv[key] = (vtype, val)
+
+                  end_kv_offset = f.tell()
+                  if end_kv_offset > file_size:
+                      raise ArtifactVerificationError("GGUF metadata cursor exceeded file size")
+
+                  alignment = 32
+                  align_entry = kv.get("general.alignment")
+                  if align_entry is not None:
+                      _, align_val = align_entry
+                      if (
+                          not isinstance(align_val, int)
+                          or align_val <= 0
+                          or (align_val & (align_val - 1)) != 0
+                          or align_val > MAX_ALIGNMENT
+                      ):
+                          raise ArtifactVerificationError(f"Invalid general.alignment value: {align_val!r}")
+                      alignment = align_val
+
+                  seen_tensor_names = set()
+                  duplicate_tensor_names = []
+                  tensor_records = []
+                  for t_idx in range(tensor_count):
+                      t_name, _ = read_gguf_string(
+                          f, file_size, MAX_KEY_LEN, True, f"tensor_name[{t_idx}]"
+                      )
+                      if t_name in seen_tensor_names:
+                          if len(duplicate_tensor_names) < 10:
+                              duplicate_tensor_names.append(t_name)
+                      else:
+                          seen_tensor_names.add(t_name)
+
+                      (n_dims,) = struct.unpack(
+                          "<I", read_exact_bounded(f, 4, file_size, f"tensor_ndims[{t_idx}]")
+                      )
+                      if n_dims > MAX_HEADER_TENSOR_DIMS:
+                          raise ArtifactVerificationError(
+                              f"Corrupt tensor n_dims={n_dims} (> {MAX_HEADER_TENSOR_DIMS}) at tensor[{t_idx}]"
+                          )
+                      dims_raw = read_exact_bounded(f, 8 * n_dims, file_size, f"tensor_dims[{t_idx}]")
+                      dims = list(struct.unpack(f"<{n_dims}Q", dims_raw)) if n_dims > 0 else []
+                      ggml_type, tensor_offset = struct.unpack(
+                          "<IQ", read_exact_bounded(f, 12, file_size, f"tensor_type_offset[{t_idx}]")
+                      )
+                      tensor_records.append(
+                          {
+                              "index": t_idx,
+                              "name": t_name,
+                              "n_dims": n_dims,
+                              "dims": dims,
+                              "ggml_type": ggml_type,
+                              "offset": tensor_offset,
+                          }
+                      )
+
+                  if duplicate_tensor_names:
+                      raise ArtifactVerificationError(
+                          f"Duplicate GGUF tensor names detected: {duplicate_tensor_names[:5]}"
+                      )
+
+                  end_tensor_info_offset = f.tell()
+                  data_section_start = ((end_tensor_info_offset + alignment - 1) // alignment) * alignment
+
+                  if tensor_count > 0 and data_section_start >= file_size:
+                      raise ArtifactVerificationError(
+                          f"Truncated GGUF: data_section_start {data_section_start} >= file_size {file_size}"
+                      )
+
+                  validated_ranges = []
+                  unvalidated_starts = []
+                  unvalidated_tensors = []
+                  max_tensor_end = data_section_start
+
+                  for tr in tensor_records:
+                      t_idx = tr["index"]
+                      t_name = tr["name"]
+                      t_offset = tr["offset"]
+                      n_dims = tr["n_dims"]
+                      dims = tr["dims"]
+                      ggml_type = tr["ggml_type"]
+
+                      if t_offset % alignment != 0:
+                          raise ArtifactVerificationError(
+                              f"Unaligned tensor offset {t_offset} (alignment={alignment}) at tensor[{t_idx}]"
+                          )
+                      tensor_start = data_section_start + t_offset
+                      if tensor_start >= file_size:
+                          raise ArtifactVerificationError(
+                              f"Tensor[{t_idx}] offset start {tensor_start} exceeds file_size {file_size}"
+                          )
+
+                      if n_dims < 1 or n_dims > MAX_VALIDATED_TENSOR_DIMS:
+                          unvalidated_starts.append((tensor_start, t_idx, t_name))
+                          if len(unvalidated_tensors) < 10:
+                              unvalidated_tensors.append(
+                                  f"tensor[{t_idx}] unsupported n_dims={n_dims}"
+                              )
+                          continue
+
+                      if any(d <= 0 or d > MAX_TENSOR_DIM_SIZE for d in dims):
+                          raise ArtifactVerificationError(
+                              f"Invalid tensor dimension bounds {dims} at tensor[{t_idx}]"
+                          )
+
+                      total_elems = 1
+                      for d in dims:
+                          total_elems *= d
+                          if total_elems > MAX_TENSOR_ELEMENTS:
+                              raise ArtifactVerificationError(
+                                  f"Tensor[{t_idx}] element count exceeds bound {MAX_TENSOR_ELEMENTS}"
+                              )
+
+                      spec = GGML_TYPE_SPECS.get(ggml_type)
+                      if spec is None:
+                          unvalidated_starts.append((tensor_start, t_idx, t_name))
+                          if len(unvalidated_tensors) < 10:
+                              unvalidated_tensors.append(
+                                  f"tensor[{t_idx}] unsupported ggml_type={ggml_type}"
+                              )
+                          continue
+
+                      type_name, blck_size, type_size = spec
+                      if dims[0] % blck_size != 0:
+                          raise ArtifactVerificationError(
+                              f"Tensor[{t_idx}] ({type_name}) dim[0]={dims[0]} not divisible by blck_size={blck_size}"
+                          )
+
+                      other_elems = 1
+                      for d in dims[1:]:
+                          other_elems *= d
+                      tensor_nbytes = (dims[0] // blck_size) * type_size * other_elems
+                      tensor_end = tensor_start + tensor_nbytes
+                      if tensor_end > file_size:
+                          raise ArtifactVerificationError(
+                              f"Truncated GGUF tensor[{t_idx}] ({type_name}): payload [{tensor_start}, {tensor_end}) exceeds file_size {file_size}"
+                          )
+
+                      validated_ranges.append((tensor_start, tensor_end, t_idx, t_name))
+                      if tensor_end > max_tensor_end:
+                          max_tensor_end = tensor_end
+
+                  # Detect overlapping tensor payload ranges among validated tensors
+                  validated_ranges.sort(key=lambda r: (r[0], r[1], r[2]))
+                  for i in range(1, len(validated_ranges)):
+                      p_start, p_end, p_idx, p_name = validated_ranges[i - 1]
+                      c_start, c_end, c_idx, c_name = validated_ranges[i]
+                      if c_start < p_end:
+                          raise ArtifactVerificationError(
+                              f"Overlapping GGUF tensor payload ranges: tensor[{p_idx}] ({p_name}) [{p_start}, {p_end}) overlaps tensor[{c_idx}] ({c_name}) [{c_start}, {c_end})"
+                          )
+
+                  # Also ensure no unvalidated tensor start offset falls inside a validated tensor range
+                  if validated_ranges and unvalidated_starts:
+                      starts_only = [r[0] for r in validated_ranges]
+                      for u_start, u_idx, u_name in unvalidated_starts:
+                          pos = bisect.bisect_right(starts_only, u_start) - 1
+                          if pos >= 0:
+                              v_start, v_end, v_idx, v_name = validated_ranges[pos]
+                              if v_start <= u_start < v_end:
+                                  raise ArtifactVerificationError(
+                                      f"Overlapping GGUF tensor start offset: tensor[{u_idx}] ({u_name}) at {u_start} falls inside tensor[{v_idx}] ({v_name}) [{v_start}, {v_end})"
+                                  )
+
+              return {
+                  "version": version,
+                  "tensor_count": tensor_count,
+                  "validated_tensors": len(validated_ranges),
+                  "unvalidated_tensors": unvalidated_tensors,
+                  "kv_count": kv_count,
+                  "alignment": alignment,
+                  "end_kv_offset": end_kv_offset,
+                  "data_section_start": data_section_start,
+                  "max_tensor_end": max_tensor_end,
+                  "file_size": file_size,
+                  "kv": kv,
+              }
+
+          def evaluate_chat_template(kv):
+              entry = kv.get("tokenizer.chat_template")
+              if entry is None:
+                  return {
+                      "present": False,
+                      "format": "missing",
+                      "chatml_compatible": False,
+                  }
+              vtype, value = entry
+              if vtype == GGUF_TYPE_STRING and isinstance(value, str):
+                  fmt = "string"
+                  joined = value
+              elif vtype == GGUF_TYPE_ARRAY and isinstance(value, list):
+                  if not all(isinstance(x, str) for x in value):
+                      raise ArtifactVerificationError("tokenizer.chat_template array contains non-string items")
+                  fmt = f"array<string> ({len(value)} entries)"
+                  joined = "\n".join(value)
+              else:
+                  raise ArtifactVerificationError(
+                      f"tokenizer.chat_template has unsupported GGUF type {vtype}"
+                  )
+              has_start = "<|im_start|>" in joined
+              has_end = "<|im_end|>" in joined
+              return {
+                  "present": True,
+                  "format": fmt,
+                  "chatml_compatible": bool(joined.strip() and has_start and has_end),
+              }
+
+          report = {
+              "preferred_repo": os.environ.get("PREFERRED_REPO", "auto").strip(),
+              "repo_checks": [],
+              "selected": None,
+              "upstream": None,
+              "integrity": {},
+              "gguf": None,
+              "chat_template": None,
+              "licensing": {},
+              "incomplete_reasons": [],
+              "fail_reasons": [],
+              "final_status": "FAIL",
+          }
+
+          tmp_dir = os.environ["TMP_MODEL_DIR"]
+          download_path = os.path.join(tmp_dir, "verified_candidate.gguf")
+
+          try:
+              if report["preferred_repo"] not in ALLOWED_INPUTS:
+                  raise ArtifactVerificationError(
+                      f"Unsupported preferred_repo input: {report['preferred_repo']!r}"
+                  )
+
+              repos_to_inspect = (
+                  CANDIDATE_REPOS if report["preferred_repo"] == "auto" else [report["preferred_repo"]]
+              )
+
+              selected_meta = None
+              transient_repo_errors = []
+              for repo in repos_to_inspect:
+                  try:
+                      meta = inspect_repo_metadata(repo)
+                      report["repo_checks"].append(
+                          {
+                              "repo": repo,
+                              "commit_sha": meta["commit_sha"],
+                              "gguf_count": len(meta["gguf_files"]),
+                              "q4_candidates": meta["q4_candidates"],
+                              "error": None,
+                          }
+                      )
+                      if selected_meta is None and meta["q4_candidates"]:
+                          selected_meta = meta
+                  except TransientVerificationError as e:
+                      transient_repo_errors.append(str(e))
+                      report["repo_checks"].append(
+                          {
+                              "repo": repo,
+                              "commit_sha": "N/A",
+                              "gguf_count": 0,
+                              "q4_candidates": [],
+                              "error": str(e),
+                          }
+                      )
+                  except ArtifactVerificationError as e:
+                      report["repo_checks"].append(
+                          {
+                              "repo": repo,
+                              "commit_sha": "N/A",
+                              "gguf_count": 0,
+                              "q4_candidates": [],
+                              "error": str(e),
+                          }
+                      )
+
+              if selected_meta is None:
+                  if transient_repo_errors:
+                      raise TransientVerificationError(
+                          "Could not complete candidate repository inspection due to transient network/service errors"
+                      )
+                  raise ArtifactVerificationError(
+                      "No single-file Q4_K_M GGUF candidate found in inspected conversion repositories"
+                  )
+
+              q4_list = sorted(
+                  selected_meta["q4_candidates"],
+                  key=lambda n: (0 if n == "SmolLM2-360M-Instruct-Q4_K_M.gguf" else 1, n.lower()),
+              )
+              filename = q4_list[0]
+              if not SAFE_FILENAME_RE.fullmatch(filename):
+                  raise ArtifactVerificationError(f"Unsafe GGUF filename rejected: {filename!r}")
+
+              commit_sha = selected_meta["commit_sha"]
+              download_url = (
+                  f"https://huggingface.co/{selected_meta['encoded_repo']}/resolve/"
+                  f"{commit_sha}/{urllib.parse.quote(filename)}"
+              )
+              if f"/resolve/{commit_sha}/" not in download_url or "/resolve/main/" in download_url:
+                  raise ArtifactVerificationError("Download URL is not pinned to an immutable 40-char commit SHA")
+
+              conversion_class = (
+                  "First-Party GGUF Conversion Repository (same org as upstream base model)"
+                  if selected_meta["repo"] == FIRST_PARTY_GGUF_REPO
+                  else "Community GGUF Conversion Repository"
+              )
+
+              report["selected"] = {
+                  "repo": selected_meta["repo"],
+                  "commit_sha": commit_sha,
+                  "filename": filename,
+                  "download_url": download_url,
+                  "conversion_class": conversion_class,
+                  "upstream_base_repo": UPSTREAM_BASE_REPO,
+              }
+
+              # Inspect upstream base model repository separately
+              try:
+                  upstream_meta = inspect_repo_metadata(UPSTREAM_BASE_REPO)
+                  report["upstream"] = {
+                      "repo": UPSTREAM_BASE_REPO,
+                      "commit_sha": upstream_meta["commit_sha"],
+                      "licenses": upstream_meta["licenses"],
+                      "readme_fetched": upstream_meta["readme_fetched"],
+                      "error": None,
+                  }
+              except (TransientVerificationError, ArtifactVerificationError) as e:
+                  report["upstream"] = {
+                      "repo": UPSTREAM_BASE_REPO,
+                      "commit_sha": "N/A",
+                      "licenses": [],
+                      "readme_fetched": False,
+                      "error": str(e),
+                  }
+
+              # Extract & normalize API checksum + size metadata
+              sib_entry = next(
+                  (
+                      s
+                      for s in (selected_meta["rev_meta"].get("siblings") or [])
+                      if isinstance(s, dict) and s.get("rfilename") == filename
+                  ),
+                  {},
+              )
+              tree_entry = selected_meta["tree_by_path"].get(filename) or {}
+
+              api_lfs = sib_entry.get("lfs") or tree_entry.get("lfs") or {}
+              if not isinstance(api_lfs, dict):
+                  raise ArtifactVerificationError("Malformed LFS object in Hugging Face API metadata")
+
+              raw_api_oid = api_lfs.get("oid") or api_lfs.get("sha256")
+              api_sha256 = normalize_sha256(raw_api_oid, "HF API lfs.oid") if raw_api_oid is not None else None
+              raw_api_size = api_lfs.get("size")
+              if raw_api_size is None:
+                  raw_api_size = (
+                      sib_entry.get("size") if sib_entry.get("size") is not None else tree_entry.get("size")
+                  )
+              api_size = normalize_size(raw_api_size, "HF API size") if raw_api_size is not None else None
+
+              # Inspect raw endpoint LFS pointer explicitly
+              ptr = inspect_raw_lfs_pointer(selected_meta["encoded_repo"], commit_sha, filename)
+              ptr_sha256 = ptr["oid"]
+              ptr_size = ptr["size"]
+
+              expected_sha256 = api_sha256 or ptr_sha256
+              expected_size = api_size if api_size is not None else ptr_size
+              if api_sha256 and ptr_sha256:
+                  cross_check_mode = "HF API + Raw LFS pointer cross-checked"
+              elif api_sha256:
+                  cross_check_mode = "HF API metadata only (raw LFS pointer unavailable)"
+              elif ptr_sha256:
+                  cross_check_mode = "Raw LFS pointer only (HF API SHA-256 unavailable)"
+              else:
+                  cross_check_mode = "No authoritative SHA-256 metadata"
+
+              report["integrity"] = {
+                  "expected_size": expected_size,
+                  "api_size": api_size,
+                  "ptr_size": ptr_size if ptr_size is not None else "Unavailable",
+                  "actual_bytes": None,
+                  "expected_sha256": expected_sha256,
+                  "api_sha256": api_sha256,
+                  "ptr_status": ptr["status"],
+                  "ptr_sha256": ptr_sha256 if ptr_sha256 is not None else "Unavailable",
+                  "cross_check_mode": cross_check_mode,
+                  "actual_sha256": None,
+                  "historical_size_matches": None,
+                  "historical_sha256_matches": None,
+              }
+
+              if api_sha256 and ptr_sha256 and api_sha256 != ptr_sha256:
+                  raise ArtifactVerificationError(
+                      f"Checksum metadata conflict: API={api_sha256} vs LFS_pointer={ptr_sha256}"
+                  )
+              if api_size is not None and ptr_size is not None and api_size != ptr_size:
+                  raise ArtifactVerificationError(
+                      f"Size metadata conflict: API={api_size} vs LFS_pointer={ptr_size}"
+                  )
+
+              if expected_size is not None and expected_size > MAX_DOWNLOAD_BYTES:
+                  raise ArtifactVerificationError(
+                      f"Expected size {expected_size} exceeds MAX_DOWNLOAD_BYTES ({MAX_DOWNLOAD_BYTES})"
+                  )
+
+              free_bytes = shutil.disk_usage(tmp_dir).free
+              required_free = (expected_size if expected_size is not None else MAX_DOWNLOAD_BYTES) + MIN_FREE_DISK_MARGIN
+              if free_bytes < required_free:
+                  raise TransientVerificationError(
+                      f"Insufficient runner disk space in {tmp_dir}: free={free_bytes}, required={required_free}"
+                  )
+
+              actual_bytes, actual_sha256 = download_verified_stream(
+                  download_url, download_path, expected_size
+              )
+              report["integrity"].update(
+                  {
+                      "actual_bytes": actual_bytes,
+                      "actual_sha256": actual_sha256,
+                      "historical_size_matches": actual_bytes == HISTORICAL_BYTES,
+                      "historical_sha256_matches": actual_sha256 == HISTORICAL_SHA256,
+                  }
+              )
+
+              if expected_size is None:
+                  report["incomplete_reasons"].append("Authoritative metadata byte size is missing")
+              elif actual_bytes != expected_size:
+                  report["fail_reasons"].append(
+                      f"Exact size mismatch: expected {expected_size} bytes, got {actual_bytes} bytes"
+                  )
+
+              if expected_sha256 is None:
+                  report["incomplete_reasons"].append("Authoritative LFS/API SHA-256 metadata is missing")
+              elif actual_sha256 != expected_sha256:
+                  report["fail_reasons"].append(
+                      f"SHA-256 mismatch: expected {expected_sha256}, computed {actual_sha256}"
+                  )
+
+              # Parse GGUF header, KV metadata, tensor-info records, and tensor payload ranges
+              gguf = inspect_gguf_file(download_path)
+              report["gguf"] = gguf
+              kv = gguf["kv"]
+
+              if gguf["unvalidated_tensors"]:
+                  report["incomplete_reasons"].append(
+                      f"{gguf['tensor_count'] - gguf['validated_tensors']} of {gguf['tensor_count']} tensors have unsupported GGML types or dimensions for payload-size validation ({'; '.join(gguf['unvalidated_tensors'][:3])})"
+                  )
+
+              arch = kv.get("general.architecture", (None, None))[1]
+              file_type = kv.get("general.file_type", (None, None))[1]
+              chat_info = evaluate_chat_template(kv)
+              report["chat_template"] = chat_info
+
+              if arch != "llama":
+                  report["fail_reasons"].append(
+                      f"Unexpected GGUF general.architecture={arch!r} (expected 'llama')"
+                  )
+              if file_type != 15:
+                  report["fail_reasons"].append(
+                      f"Unexpected GGUF general.file_type={file_type!r} (expected 15 for MOSTLY_Q4_K_M)"
+                  )
+              if not chat_info["present"]:
+                  report["incomplete_reasons"].append(
+                      "GGUF metadata lacks tokenizer.chat_template; ChatML compatibility unverified"
+                  )
+              elif not chat_info["chatml_compatible"]:
+                  report["fail_reasons"].append(
+                      "tokenizer.chat_template is present but missing ChatML markers (<|im_start|> / <|im_end|>)"
+                  )
+
+              # Evaluate upstream licensing & conversion repository licensing strictly separately
+              gguf_licenses = selected_meta["licenses"]
+              upstream_licenses = (report["upstream"] or {}).get("licenses", [])
+              base_models = selected_meta["base_models"]
+              body_lower = selected_meta["readme_body"].lower()
+              has_base_ref = (
+                  any(UPSTREAM_BASE_REPO.lower() in b.lower() for b in base_models)
+                  or UPSTREAM_BASE_REPO.lower() in body_lower
+              )
+              prov = evaluate_conversion_provenance(selected_meta)
+
+              report["licensing"] = {
+                  "gguf_repo_licenses": gguf_licenses,
+                  "upstream_repo_licenses": upstream_licenses,
+                  "base_model_refs": base_models,
+                  "has_base_model_attribution": has_base_ref,
+                  "has_conversion_provenance": prov["has_provenance"],
+                  "provenance_evidence": prov["evidence"],
+                  "readme_fetched": selected_meta["readme_fetched"],
+              }
+
+              up_status, up_reason = classify_license_set(
+                  upstream_licenses, f"Upstream base model ({UPSTREAM_BASE_REPO})"
+              )
+              if up_status == "FAIL":
+                  report["fail_reasons"].append(up_reason)
+              elif up_status == "INCOMPLETE":
+                  report["incomplete_reasons"].append(up_reason)
+
+              gg_status, gg_reason = classify_license_set(
+                  gguf_licenses, f"GGUF conversion repository ({selected_meta['repo']})"
+              )
+              if gg_status == "FAIL":
+                  report["fail_reasons"].append(gg_reason)
+              elif gg_status == "INCOMPLETE":
+                  report["incomplete_reasons"].append(gg_reason)
+
+              if not selected_meta["readme_fetched"] or not has_base_ref or not prov["has_provenance"]:
+                  report["incomplete_reasons"].append(
+                      "Insufficient explicit model-card attribution or conversion tool provenance in repository metadata"
+                  )
+
+              if report["fail_reasons"]:
+                  report["final_status"] = "FAIL"
+              elif report["incomplete_reasons"]:
+                  report["final_status"] = "INCOMPLETE"
+              else:
+                  report["final_status"] = "PASS"
+
+          except TransientVerificationError as exc:
+              report["incomplete_reasons"].append(str(exc))
+              report["final_status"] = "INCOMPLETE"
+
+          except ArtifactVerificationError as exc:
+              report["fail_reasons"].append(str(exc))
+              report["final_status"] = "FAIL"
+
+          except Exception as exc:
+              report["fail_reasons"].append(f"Unexpected internal error: {exc}")
+              report["final_status"] = "FAIL"
+
+          finally:
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  lines = []
+                  lines.append("# ATLAS Model Artifact Verification Summary")
+                  lines.append("")
+                  lines.append(f"**Final Status:** `{report['final_status']}`")
+                  lines.append("")
+
+                  lines.append("## 1. Conversion Repository Inspection")
+                  lines.append("| Conversion Repository | Commit SHA | `.gguf` Files | Q4_K_M Candidates | Status |")
+                  lines.append("| --- | --- | --- | --- | --- |")
+                  for rc in report["repo_checks"]:
+                      cands = ", ".join(rc["q4_candidates"]) if rc["q4_candidates"] else "None"
+                      st = f"Error: {rc['error']}" if rc["error"] else "OK"
+                      lines.append(
+                          f"| {sanitize_md(rc['repo'])} | `{sanitize_md(rc['commit_sha'])}` | "
+                          f"{rc['gguf_count']} | {sanitize_md(cands)} | {sanitize_md(st)} |"
+                      )
+                  lines.append("")
+
+                  sel = report["selected"]
+                  if sel:
+                      lines.append("## 2. Selected Artifact & Base Model Identity")
+                      lines.append("| Field | Verified Value |")
+                      lines.append("| --- | --- |")
+                      lines.append(f"| GGUF Conversion Repository | {sanitize_md(sel['repo'])} |")
+                      lines.append(f"| Repository Classification | {sanitize_md(sel['conversion_class'])} |")
+                      lines.append(f"| Upstream Base Model Repository | {sanitize_md(sel['upstream_base_repo'])} |")
+                      lines.append(f"| Conversion Commit SHA | `{sanitize_md(sel['commit_sha'])}` |")
+                      lines.append(f"| Exact Filename | `{sanitize_md(sel['filename'])}` |")
+                      lines.append(f"| Pinned URL | `{sanitize_md(sel['download_url'], 260)}` |")
+                      lines.append("")
+
+                  integ = report["integrity"]
+                  if integ:
+                      lines.append("## 3. Binary Integrity & Size")
+                      lines.append("| Check | Value |")
+                      lines.append("| --- | --- |")
+                      lines.append(f"| Checksum Cross-Check Mode | {sanitize_md(integ.get('cross_check_mode'))} |")
+                      lines.append(f"| HF API Size (bytes) | `{integ.get('api_size')}` |")
+                      lines.append(f"| HF API Normalized SHA-256 | `{sanitize_md(integ.get('api_sha256'))}` |")
+                      lines.append(f"| Raw LFS Pointer Status | {sanitize_md(integ.get('ptr_status'))} |")
+                      lines.append(f"| Raw LFS Pointer Size (bytes) | `{integ.get('ptr_size')}` |")
+                      lines.append(f"| Raw LFS Pointer SHA-256 | `{sanitize_md(integ.get('ptr_sha256'))}` |")
+                      lines.append(f"| Actual Downloaded Size (bytes) | `{integ.get('actual_bytes')}` |")
+                      lines.append(f"| Actual Computed SHA-256 | `{sanitize_md(integ.get('actual_sha256'))}` |")
+                      lines.append(f"| Matches Historical Size (`{HISTORICAL_BYTES}`) | `{integ.get('historical_size_matches')}` |")
+                      lines.append(f"| Matches Historical SHA-256 | `{integ.get('historical_sha256_matches')}` |")
+                      lines.append("")
+
+                  gguf = report["gguf"]
+                  chat = report["chat_template"]
+                  if gguf:
+                      kv = gguf["kv"]
+                      lines.append("## 4. GGUF Header, KV Metadata, Tensor Info & Payload Range Validation")
+                      lines.append(
+                          "_Verification scope: validates GGUF header, KV metadata, duplicate tensor names, offset alignment, calculated tensor payload byte ranges `[offset, offset + nbytes) <= file_size`, and payload range overlap across supported GGML types (`ggml-common.h` / `GGML_QUANT_SIZES`) and `1..4`D tensors; tensor weight values are not dequantized or mathematically validated._"
+                      )
+                      lines.append("")
+                      lines.append("| Property | Observed Value |")
+                      lines.append("| --- | --- |")
+                      lines.append(f"| GGUF Version | `{gguf['version']}` |")
+                      lines.append(
+                          f"| Tensors (Payload-Range Validated / Total) | `{gguf['validated_tensors']} / {gguf['tensor_count']}` |"
+                      )
+                      overlap_status = (
+                          "None detected (partial: unsupported tensors omitted from range-overlap check)"
+                          if gguf["unvalidated_tensors"]
+                          else "None detected"
+                      )
+                      lines.append(f"| Duplicate Tensor Names / Payload Overlaps | `{overlap_status}` |")
+                      lines.append(f"| KV Metadata Count | `{gguf['kv_count']}` |")
+                      lines.append(
+                          f"| Alignment / Validated Payload Span | `{gguf['alignment']}` bytes / `[{gguf['data_section_start']}, {gguf['max_tensor_end']}]` of `{gguf['file_size']}` |"
+                      )
+                      lines.append(f"| `general.architecture` | `{sanitize_md(kv.get('general.architecture', (None, None))[1])}` |")
+                      lines.append(f"| `general.file_type` | `{sanitize_md(kv.get('general.file_type', (None, None))[1])}` (15 = Q4_K_M) |")
+                      lines.append(f"| `general.quantization_version` (header metadata only) | `{sanitize_md(kv.get('general.quantization_version', (None, None))[1])}` |")
+                      lines.append(f"| `llama.context_length` | `{sanitize_md(kv.get('llama.context_length', (None, None))[1])}` |")
+                      if chat:
+                          lines.append(f"| `tokenizer.chat_template` Format | `{sanitize_md(chat['format'])}` |")
+                          lines.append(f"| ChatML Compatible (`<\\|im_start\\|>` / `<\\|im_end\\|>`) | `{chat['chatml_compatible']}` |")
+                      lines.append("")
+
+                  lic = report["licensing"]
+                  up = report["upstream"]
+                  if lic or up:
+                      lines.append("## 5. Licensing & Provenance (Evaluated Separately)")
+                      lines.append(
+                          "_Policy: exact identifier `apache-2.0` is required independently on both the upstream base-model repository and the GGUF conversion repository; explicit incompatible identifiers (NC/GPL/AGPL/LGPL/proprietary) FAIL; missing or ambiguous identifiers remain INCOMPLETE._"
+                      )
+                      lines.append("")
+                      lines.append("| Component | Details |")
+                      lines.append("| --- | --- |")
+                      if up:
+                          up_lic = ", ".join(up["licenses"]) if up["licenses"] else "Missing/Unverified"
+                          lines.append(
+                              f"| Upstream Base Model (`{sanitize_md(up['repo'])}` @ `{sanitize_md(up['commit_sha'])}`) | "
+                              f"Declared Licence: `{sanitize_md(up_lic)}` |"
+                          )
+                      if lic:
+                          gg_lic = ", ".join(lic["gguf_repo_licenses"]) if lic["gguf_repo_licenses"] else "Missing/Unverified"
+                          bm_refs = ", ".join(lic["base_model_refs"]) if lic["base_model_refs"] else "None declared"
+                          prov_ev = "; ".join(lic["provenance_evidence"]) if lic["provenance_evidence"] else "None found"
+                          lines.append(f"| GGUF Conversion Repo Declared Licence | `{sanitize_md(gg_lic)}` |")
+                          lines.append(f"| Declared `base_model` Metadata | `{sanitize_md(bm_refs)}` |")
+                          lines.append(f"| Model-Card Base Attribution Present | `{lic['has_base_model_attribution']}` |")
+                          lines.append(f"| Explicit Conversion Provenance Present | `{lic['has_conversion_provenance']}` ({sanitize_md(prov_ev, 200)}) |")
+                      lines.append("")
+                      lines.append(
+                          "> Redistribution notice: Conversion repository licensing is never inferred from the upstream model licence, and automated metadata inspection does not constitute legal verification of third-party redistribution rights."
+                      )
+                      lines.append("")
+
+                  if report["incomplete_reasons"]:
+                      lines.append("## Incomplete Verification Reasons")
+                      for r in report["incomplete_reasons"]:
+                          lines.append(f"- {sanitize_md(r, 240)}")
+                      lines.append("")
+
+                  if report["fail_reasons"]:
+                      lines.append("## Failure / Error Reasons")
+                      for r in report["fail_reasons"]:
+                          lines.append(f"- {sanitize_md(r, 240)}")
+                      lines.append("")
+
+                  with open(summary_path, "a", encoding="utf-8") as sf:
+                      sf.write("\n".join(lines) + "\n")
+
+          if report["final_status"] == "FAIL":
+              for r in report["fail_reasons"]:
+                  print(f"FAIL: {sanitize_log(r)}", file=sys.stderr)
+              sys.exit(1)
+          elif report["final_status"] == "INCOMPLETE":
+              for r in report["incomplete_reasons"]:
+                  print(f"INCOMPLETE: {sanitize_log(r)}", file=sys.stderr)
+              sys.exit(2)
+          else:
+              print("Verification PASSED.")
+          PYEOF
+
+      - name: Clean up temporary verification files
+        if: always()
+        run: rm -rf "$TMP_MODEL_DIR"

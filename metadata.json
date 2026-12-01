@@ -1,6 +1,6 @@
 {
-  "name": "MOUSE",
-  "description": "My Own Ultimate Smart Entity — Complete Offline-First AI Personal Assistant with local memory, research, and multi-provider intelligence.",
+  "name": "ATLAS",
+  "description": "Autonomous Thinking, Learning and Adaptive System — Self-contained on-device AI assistant with unified Room memory, bundled Core AI runtime, MCP/API tools, and authorized device control.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

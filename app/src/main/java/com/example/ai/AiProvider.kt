@@ -9,24 +9,43 @@ data class GenerationRequest(
     val messages: List<ChatMessage>,
     val contextInfo: String = "",
     val systemPromptOverride: String? = null,
-    val temperature: Float = 0.7f
+    val temperature: Float = 0.7f,
+    val maxTokens: Int = 256
 )
 
 data class GenerationResult(
     val content: String,
     val providerName: String,
-    val isOnline: Boolean,
+    val isOnline: Boolean = false,
+    val isGenuineNeuralInference: Boolean = false,
     val sourcesUsed: List<String> = emptyList(),
     val confidence: Float = 1.0f,
     val latencyMs: Long = 0L,
+    val wasCancelled: Boolean = false,
     val error: String? = null
 )
 
 data class ProviderAvailability(
     val isAvailable: Boolean,
     val reason: String,
-    val latencyMs: Long = 0L
+    val latencyMs: Long = 0L,
+    val readiness: CoreAiReadiness = if (isAvailable) CoreAiReadiness.LOADED else CoreAiReadiness.DEGRADED_KNOWLEDGE_ONLY
 )
+
+enum class CoreAiReadiness {
+    PROVISIONING,
+    READY_STANDBY,
+    LOADING,
+    LOADED,
+    GENERATING,
+    DEGRADED_KNOWLEDGE_ONLY,
+    ERROR
+}
+
+sealed class StreamingGenerationEvent {
+    data class Token(val text: String, val accumulatedText: String) : StreamingGenerationEvent()
+    data class Completed(val result: GenerationResult) : StreamingGenerationEvent()
+}
 
 interface AiProvider {
     val id: String

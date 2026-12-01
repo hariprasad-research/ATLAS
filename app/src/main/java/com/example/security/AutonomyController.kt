@@ -33,6 +33,18 @@ class AutonomyController private constructor(context: Context) {
     private val _pendingAction = MutableStateFlow<PendingAction?>(null)
     val pendingAction: StateFlow<PendingAction?> = _pendingAction.asStateFlow()
 
+    @Volatile
+    private var emergencyStopActive: Boolean = false
+
+    fun isEmergencyStopped(): Boolean = emergencyStopActive
+
+    fun setEmergencyStop(engaged: Boolean) {
+        emergencyStopActive = engaged
+        if (engaged) {
+            _pendingAction.value = null
+        }
+    }
+
     fun setOperatingMode(newMode: OperatingMode) {
         _mode.value = newMode
         prefs.edit().putString(KEY_MODE, newMode.name).apply()
@@ -42,6 +54,7 @@ class AutonomyController private constructor(context: Context) {
      * Determines whether an action requires explicit user authorization dialog.
      */
     fun requiresUserConfirmation(isSensitive: Boolean): Boolean {
+        if (emergencyStopActive) return true
         return when (_mode.value) {
             OperatingMode.CONTROLLED -> true // Always asks
             OperatingMode.INTELLIGENT -> isSensitive // Asks for sensitive actions
@@ -50,6 +63,7 @@ class AutonomyController private constructor(context: Context) {
     }
 
     fun requestActionAuthorization(action: PendingAction) {
+        if (emergencyStopActive) return
         _pendingAction.value = action
     }
 

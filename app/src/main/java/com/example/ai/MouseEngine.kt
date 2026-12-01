@@ -1,21 +1,26 @@
 package com.example.ai
 
 import android.content.Context
-import com.example.ai.providers.GeminiProvider
 import com.example.ai.providers.LocalInferenceProvider
-import com.example.ai.providers.OpenAiCompatibleProvider
 import com.example.data.local.AppDatabase
 import com.example.data.local.entities.MemoryEntity
 import com.example.data.local.entities.MessageEntity
+import com.example.data.local.entities.ToolExecutionLogEntity
 import com.example.security.KeystoreManager
 import com.example.security.PermissionGate
+import com.example.ui.InteractionMode
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
+/**
+ * Unified self-contained ATLAS CORE AI orchestrator.
+ * Routes all SEARCH, CONNECTION, and FULL ACCESS turns exclusively through
+ * on-device memory, knowledge retrieval, and the local GGUF engine.
+ */
 class MouseEngine(
     private val context: Context,
     val database: AppDatabase,
@@ -29,67 +34,266 @@ class MouseEngine(
         database.researchDao()
     )
 
-    val geminiProvider = GeminiProvider(
-        keystoreManager,
-        permissionGate
-    )
-
-    val openAiProvider = OpenAiCompatibleProvider(
-        context,
-        keystoreManager,
-        permissionGate
-    )
-
-    private val prefs = context.getSharedPreferences("mouse_engine_prefs", Context.MODE_PRIVATE)
-
-    private val _selectedProviderId = MutableStateFlow(
-        prefs.getString("preferred_provider", "local_core") ?: "local_core"
-    )
-    val selectedProviderId: StateFlow<String> = _selectedProviderId.asStateFlow()
-
-    fun setPreferredProvider(providerId: String) {
-        _selectedProviderId.value = providerId
-        prefs.edit().putString("preferred_provider", providerId).apply()
-    }
-
-    fun getActiveProvider(): AiProvider {
-        // If Internet is OFF, strictly enforce Local Core provider
-        if (!permissionGate.isInternetEnabled()) {
-            return localProvider
-        }
-        return when (_selectedProviderId.value) {
-            "gemini" -> geminiProvider
-            "openai_compatible" -> openAiProvider
-            else -> localProvider
-        }
+    fun cancelActiveGeneration() {
+        localProvider.runtime.requestCancelGeneration()
     }
 
     /**
-     * Executes the central intelligence pipeline:
-     * User Input -> Intent Understanding -> Permission Check -> Memory Retrieval ->
-     * Knowledge Retrieval -> Provider Selection -> Response Generation ->
-     * Response Validation -> Memory/History Update -> User Response
+     * Executes the unified local intelligence pipeline across SEARCH, CONNECTION, and FULL_ACCESS modes,
+     * emitting streaming tokens while writing final validated responses to the unified Room database.
      */
-    suspend fun processUserMessage(
+    fun processUserMessageStreaming(
         conversationId: String,
-        userText: String
-    ): MessageEntity = withContext(Dispatchers.IO) {
+        userText: String,
+        interactionMode: InteractionMode = InteractionMode.SEARCH,
+        externalResearchContext: String = "",
+        externalSources: List<String> = emptyList(),
+        usedLiveWeb: Boolean = false,
+        maxTokens: Int = 256,
+        temperature: Float = 0.7f
+    ): Flow<StreamingGenerationEvent> = flow {
         val trimmed = userText.trim()
+        if (trimmed.isBlank()) {
+            emit(
+                StreamingGenerationEvent.Completed(
+                    GenerationResult(
+                        content = "Please enter a non-empty message or question for ATLAS.",
+                        providerName = localProvider.name,
+                        isOnline = false,
+                        isGenuineNeuralInference = false,
+                        sourcesUsed = listOf("Input Validation"),
+                        confidence = 1.0f,
+                        error = "EMPTY_PROMPT"
+                    )
+                )
+            )
+            return@flow
+        }
         val now = System.currentTimeMillis()
 
-        // 1. Record User Message
+        // 1. Record clean User Message on the single active conversation (never polluted by raw web blocks)
         val userMessage = MessageEntity(
             conversationId = conversationId,
             role = "user",
             content = trimmed,
-            timestamp = now
+            timestamp = now,
+            operatingMode = interactionMode.name
         )
         database.messageDao().insertMessage(userMessage)
 
-        // 2. Intent Understanding (Direct memory commands or system operations)
-        val lower = trimmed.lowercase(Locale.ROOT)
+        if (permissionGate.isEmergencyStopped()) {
+            val blockedReply = "ATLAS Emergency Stop is currently engaged. All AI execution, tool access, and external requests are halted until released by the owner in Core Governance."
+            val blockedMsg = MessageEntity(
+                conversationId = conversationId,
+                role = "assistant",
+                content = blockedReply,
+                providerUsed = "ATLAS Emergency Stop Guard",
+                isOnline = false,
+                timestamp = System.currentTimeMillis(),
+                sourcesJson = "[\"Hard Core Emergency Stop\"]",
+                confidence = 1.0f,
+                operatingMode = interactionMode.name
+            )
+            database.messageDao().insertMessage(blockedMsg)
+            updateConversationMeta(conversationId, interactionMode)
+            emit(
+                StreamingGenerationEvent.Completed(
+                    GenerationResult(
+                        content = blockedReply,
+                        providerName = "ATLAS Emergency Stop Guard",
+                        isOnline = false,
+                        isGenuineNeuralInference = false,
+                        sourcesUsed = listOf("Hard Core Emergency Stop"),
+                        confidence = 1.0f,
+                        wasCancelled = true
+                    )
+                )
+            )
+            return@flow
+        }
 
-        // Memory Command: "Remember that [fact]"
+        // 2. Direct Memory Commands ("Remember that ..." / "Forget ...")
+        val directMemoryReply = handleDirectMemoryCommand(conversationId, trimmed, interactionMode)
+        if (directMemoryReply != null) {
+            emit(
+                StreamingGenerationEvent.Completed(
+                    GenerationResult(
+                        content = directMemoryReply.content,
+                        providerName = directMemoryReply.providerUsed,
+                        isOnline = false,
+                        isGenuineNeuralInference = false,
+                        sourcesUsed = listOf("Personal Memory Vault"),
+                        confidence = 1.0f
+                    )
+                )
+            )
+            return@flow
+        }
+
+        // 3. Gather Unified Mode Context + Conversation Window
+        val (baseContextInfo, enabledConnId, connCount, devCount) = buildUnifiedModeContext(trimmed, interactionMode)
+        val safeExternalContext = if (externalResearchContext.isNotBlank()) {
+            com.example.service.WebContentSanitizer.stripPromptInjectionTokens(externalResearchContext)
+        } else {
+            ""
+        }
+        val contextInfo = if (safeExternalContext.isNotBlank()) {
+            "$baseContextInfo\n$safeExternalContext"
+        } else {
+            baseContextInfo
+        }
+        val recentMessages = database.messageDao().getMessagesList(conversationId).takeLast(10).map {
+            ChatMessage(role = it.role, content = it.content)
+        }
+
+        val genRequest = GenerationRequest(
+            messages = recentMessages,
+            contextInfo = contextInfo,
+            temperature = temperature.coerceIn(0.0f, 1.5f),
+            maxTokens = maxTokens.coerceIn(32, 1024)
+        )
+
+        var finalResult: GenerationResult? = null
+        localProvider.generateStreaming(genRequest).collect { event ->
+            when (event) {
+                is StreamingGenerationEvent.Token -> emit(event)
+                is StreamingGenerationEvent.Completed -> finalResult = event.result
+            }
+        }
+
+        val genResult = finalResult ?: localProvider.generate(genRequest)
+
+        if (interactionMode != InteractionMode.SEARCH) {
+            logModeExecution(interactionMode, enabledConnId, trimmed, genResult.providerName, connCount, devCount)
+        }
+
+        val finalContent = if (usedLiveWeb && !genResult.isGenuineNeuralInference && safeExternalContext.isNotBlank()) {
+            "${safeExternalContext.trim()}\n\n*(Compiled on-device from approved external web sources — Degraded Mode: Neural GGUF synthesis unavailable.)*"
+        } else {
+            genResult.content
+        }
+        val mergedSources = (externalSources + genResult.sourcesUsed).distinct()
+        val providerLabel = if (usedLiveWeb) "${genResult.providerName} + Live Web" else genResult.providerName
+
+        val assistantMessage = MessageEntity(
+            conversationId = conversationId,
+            role = "assistant",
+            content = finalContent,
+            providerUsed = providerLabel,
+            isOnline = false, // AI reasoning always remains local-only
+            timestamp = System.currentTimeMillis(),
+            sourcesJson = org.json.JSONArray(mergedSources).toString(),
+            confidence = genResult.confidence,
+            operatingMode = interactionMode.name
+        )
+        database.messageDao().insertMessage(assistantMessage)
+        updateConversationMeta(conversationId, interactionMode)
+
+        emit(
+            StreamingGenerationEvent.Completed(
+                genResult.copy(
+                    content = finalContent,
+                    providerName = providerLabel,
+                    isOnline = false,
+                    sourcesUsed = mergedSources
+                )
+            )
+        )
+    }.flowOn(Dispatchers.IO)
+
+    suspend fun processUserMessage(
+        conversationId: String,
+        userText: String,
+        interactionMode: InteractionMode = InteractionMode.SEARCH,
+        maxTokens: Int = 256,
+        temperature: Float = 0.7f
+    ): MessageEntity = withContext(Dispatchers.IO) {
+        val trimmed = userText.trim()
+        if (trimmed.isBlank()) {
+            return@withContext MessageEntity(
+                conversationId = conversationId,
+                role = "assistant",
+                content = "Please enter a non-empty message or question for ATLAS.",
+                providerUsed = localProvider.name,
+                isOnline = false,
+                timestamp = System.currentTimeMillis(),
+                sourcesJson = "[\"Input Validation\"]",
+                confidence = 1.0f,
+                operatingMode = interactionMode.name
+            )
+        }
+        val now = System.currentTimeMillis()
+
+        val userMessage = MessageEntity(
+            conversationId = conversationId,
+            role = "user",
+            content = trimmed,
+            timestamp = now,
+            operatingMode = interactionMode.name
+        )
+        database.messageDao().insertMessage(userMessage)
+
+        if (permissionGate.isEmergencyStopped()) {
+            val blockedReply = "ATLAS Emergency Stop is currently engaged. All AI execution, tool access, and external requests are halted until released by the owner in Core Governance."
+            val blockedMsg = MessageEntity(
+                conversationId = conversationId,
+                role = "assistant",
+                content = blockedReply,
+                providerUsed = "ATLAS Emergency Stop Guard",
+                isOnline = false,
+                timestamp = System.currentTimeMillis(),
+                sourcesJson = "[\"Hard Core Emergency Stop\"]",
+                confidence = 1.0f,
+                operatingMode = interactionMode.name
+            )
+            database.messageDao().insertMessage(blockedMsg)
+            updateConversationMeta(conversationId, interactionMode)
+            return@withContext blockedMsg
+        }
+
+        handleDirectMemoryCommand(conversationId, trimmed, interactionMode)?.let { return@withContext it }
+
+        val (contextInfo, enabledConnId, connCount, devCount) = buildUnifiedModeContext(trimmed, interactionMode)
+        val recentMessages = database.messageDao().getMessagesList(conversationId).takeLast(10).map {
+            ChatMessage(role = it.role, content = it.content)
+        }
+
+        val genResult = localProvider.generate(
+            GenerationRequest(
+                messages = recentMessages,
+                contextInfo = contextInfo,
+                temperature = temperature.coerceIn(0.0f, 1.5f),
+                maxTokens = maxTokens.coerceIn(32, 1024)
+            )
+        )
+
+        if (interactionMode != InteractionMode.SEARCH) {
+            logModeExecution(interactionMode, enabledConnId, trimmed, genResult.providerName, connCount, devCount)
+        }
+
+        val assistantMessage = MessageEntity(
+            conversationId = conversationId,
+            role = "assistant",
+            content = genResult.content,
+            providerUsed = genResult.providerName,
+            isOnline = false,
+            timestamp = System.currentTimeMillis(),
+            sourcesJson = org.json.JSONArray(genResult.sourcesUsed).toString(),
+            confidence = genResult.confidence,
+            operatingMode = interactionMode.name
+        )
+        database.messageDao().insertMessage(assistantMessage)
+        updateConversationMeta(conversationId, interactionMode)
+
+        assistantMessage
+    }
+
+    private suspend fun handleDirectMemoryCommand(
+        conversationId: String,
+        trimmed: String,
+        interactionMode: InteractionMode
+    ): MessageEntity? {
+        val lower = trimmed.lowercase(Locale.ROOT)
         if (lower.startsWith("remember that ") || lower.startsWith("remember: ")) {
             val fact = trimmed.substringAfter("remember that ").substringAfter("remember: ").trim()
             val key = fact.take(24).replace(Regex("[^a-zA-Z0-9 ]"), "").trim().replace(" ", "_").lowercase()
@@ -97,29 +301,31 @@ class MouseEngine(
                 category = "PERSONAL_FACT",
                 key = key.ifBlank { "user_note_${System.currentTimeMillis() % 1000}" },
                 content = fact,
-                importance = 5
+                importance = 5,
+                sourceMode = interactionMode.name
             )
             database.memoryDao().insertMemory(newMemory)
 
             val reply = "Affirmative. I have saved this permanently to your **Personal Memory Vault**:\n\n" +
-                    "• **Key:** `${newMemory.key}`\n" +
-                    "• **Content:** \"$fact\"\n\n" +
-                    "This is stored strictly on-device in your local encrypted Room database."
+                "• **Key:** `${newMemory.key}`\n" +
+                "• **Content:** \"$fact\"\n\n" +
+                "Stored strictly on-device in Room and reflected in your Personal Knowledge Profile."
             val assistantMsg = MessageEntity(
                 conversationId = conversationId,
                 role = "assistant",
                 content = reply,
-                providerUsed = "MOUSE Memory Subsystem",
+                providerUsed = "ATLAS Memory Subsystem",
                 isOnline = false,
                 timestamp = System.currentTimeMillis(),
                 sourcesJson = "[\"Personal Memory Store\"]",
-                confidence = 1.0f
+                confidence = 1.0f,
+                operatingMode = interactionMode.name
             )
             database.messageDao().insertMessage(assistantMsg)
-            return@withContext assistantMsg
+            updateConversationMeta(conversationId, interactionMode)
+            return assistantMsg
         }
 
-        // Memory Command: "Forget [fact/key]"
         if (lower.startsWith("forget ") || lower.startsWith("delete memory ")) {
             val target = trimmed.substringAfter("forget ").substringAfter("delete memory ").trim()
             val matched = database.memoryDao().searchMemories(target)
@@ -132,97 +338,110 @@ class MouseEngine(
                     conversationId = conversationId,
                     role = "assistant",
                     content = reply,
-                    providerUsed = "MOUSE Memory Subsystem",
+                    providerUsed = "ATLAS Memory Subsystem",
                     isOnline = false,
                     timestamp = System.currentTimeMillis(),
                     sourcesJson = "[\"Memory Removal Confirmation\"]",
-                    confidence = 1.0f
+                    confidence = 1.0f,
+                    operatingMode = interactionMode.name
                 )
                 database.messageDao().insertMessage(assistantMsg)
-                return@withContext assistantMsg
+                updateConversationMeta(conversationId, interactionMode)
+                return assistantMsg
             }
         }
+        return null
+    }
 
-        // 3. Memory & Knowledge Retrieval
-        val relevantMemories = try {
-            database.memoryDao().searchMemories(trimmed.take(35)).take(4)
-        } catch (e: Exception) {
+    private data class UnifiedContextResult(
+        val contextInfo: String,
+        val primaryConnectionId: String?,
+        val connectionCount: Int,
+        val deviceCount: Int
+    )
+
+    private suspend fun buildUnifiedModeContext(
+        trimmed: String,
+        interactionMode: InteractionMode
+    ): UnifiedContextResult {
+        val enabledConnections = if (interactionMode == InteractionMode.CONNECTION || interactionMode == InteractionMode.FULL_ACCESS) {
+            try {
+                database.toolConnectionDao().getEnabledConnections()
+            } catch (_: Exception) {
+                emptyList()
+            }
+        } else {
             emptyList()
         }
 
-        val relevantKnowledge = try {
-            database.knowledgeDao().searchKnowledge(trimmed.take(35)).take(3)
-        } catch (e: Exception) {
+        val registeredDevices = if (interactionMode == InteractionMode.FULL_ACCESS) {
+            try {
+                database.deviceRegistryDao().getAllDevicesList()
+            } catch (_: Exception) {
+                emptyList()
+            }
+        } else {
             emptyList()
         }
 
         val contextInfo = buildString {
-            if (relevantMemories.isNotEmpty()) {
-                append("User Personal Memories:\n")
-                for (m in relevantMemories) {
-                    append("- [${m.category}] ${m.key}: ${m.content}\n")
+            append("Active ATLAS Interaction Mode: ${interactionMode.label}\n")
+            if (enabledConnections.isNotEmpty()) {
+                append("Configured Enabled Connections (${enabledConnections.size}):\n")
+                for (c in enabledConnections.take(5)) {
+                    append("- [${c.connectionType}] ${c.name} -> ${c.baseUrlOrTarget} (Status: ${c.status})\n")
                 }
             }
-            if (relevantKnowledge.isNotEmpty()) {
-                append("Local Knowledge Base:\n")
-                for (k in relevantKnowledge) {
-                    append("- ${k.title}: ${k.content}\n")
+            if (registeredDevices.isNotEmpty()) {
+                append("Registered Control Devices (${registeredDevices.size}):\n")
+                for (d in registeredDevices.take(4)) {
+                    append("- [${d.platform}] ${d.deviceName} (${d.trustStatus}, Role: ${d.role})\n")
                 }
             }
         }
-
-        // 4. Provider Selection & Fallback Handling
-        val activeProvider = getActiveProvider()
-        val recentMessages = database.messageDao().getMessagesList(conversationId).takeLast(10).map {
-            ChatMessage(role = it.role, content = it.content)
-        }
-
-        val genRequest = GenerationRequest(
-            messages = recentMessages,
-            contextInfo = contextInfo
+        return UnifiedContextResult(
+            contextInfo = contextInfo,
+            primaryConnectionId = enabledConnections.firstOrNull()?.id,
+            connectionCount = enabledConnections.size,
+            deviceCount = registeredDevices.size
         )
+    }
 
-        var genResult = activeProvider.generate(genRequest)
-
-        // If online provider encountered an error or failed, cleanly fall back to Local Core
-        var providerDisplayName = activeProvider.name
-        var isOnlineUsed = activeProvider.isOnline
-        if (genResult.error != null && activeProvider.isOnline) {
-            val fallbackResult = localProvider.generate(genRequest)
-            genResult = fallbackResult.copy(
-                content = "*(Note: Online provider ${activeProvider.name} failed: ${genResult.error}. Fell back to MOUSE Local Core.)*\n\n${fallbackResult.content}"
+    private suspend fun logModeExecution(
+        interactionMode: InteractionMode,
+        connectionId: String?,
+        trimmed: String,
+        providerName: String,
+        connectionCount: Int,
+        deviceCount: Int
+    ) {
+        try {
+            database.toolExecutionLogDao().insertLog(
+                ToolExecutionLogEntity(
+                    connectionId = connectionId,
+                    toolName = "ATLAS_${interactionMode.name}_RUNTIME",
+                    operatingMode = interactionMode.name,
+                    requestSummary = trimmed.take(120),
+                    responseSummary = "Evaluated locally via $providerName (Connections=$connectionCount, Devices=$deviceCount)",
+                    status = "SUCCESS",
+                    requiresConfirmation = false,
+                    wasConfirmedByUser = true
+                )
             )
-            providerDisplayName = "MOUSE Local Core (Fallback)"
-            isOnlineUsed = false
+        } catch (_: Exception) {
+            // Do not block chat if telemetry logging fails
         }
+    }
 
-        // 5. Response Validation (Strict Honesty Check)
-        var validatedContent = genResult.content
-        if (!permissionGate.isInternetEnabled() && isOnlineUsed) {
-            // Safety guard: network should never have been reported as online if internet was disabled
-            isOnlineUsed = false
-            providerDisplayName = localProvider.name
-        }
-
-        // 6. Record and Save Assistant Response
-        val assistantMessage = MessageEntity(
-            conversationId = conversationId,
-            role = "assistant",
-            content = validatedContent,
-            providerUsed = providerDisplayName,
-            isOnline = isOnlineUsed,
-            timestamp = System.currentTimeMillis(),
-            sourcesJson = "[${genResult.sourcesUsed.joinToString(",") { "\"$it\"" }}]",
-            confidence = genResult.confidence
-        )
-        database.messageDao().insertMessage(assistantMessage)
-
-        // Update conversation timestamp
+    private suspend fun updateConversationMeta(conversationId: String, mode: InteractionMode) {
         val conv = database.conversationDao().getConversationById(conversationId)
         if (conv != null) {
-            database.conversationDao().updateConversation(conv.copy(updatedAt = System.currentTimeMillis()))
+            database.conversationDao().updateConversation(
+                conv.copy(
+                    updatedAt = System.currentTimeMillis(),
+                    activeMode = mode.name
+                )
+            )
         }
-
-        assistantMessage
     }
 }

@@ -1,0 +1,996 @@
+# ATLAS — COMPLETE SELF-CONTAINED AI CORE, INTELLIGENT NETWORK ACCESS & ARCHITECTURE MIGRATION
+
+## PROJECT VISION
+
+Transform ATLAS (Autonomous Thinking, Learning and Adaptive System) into a unified, independent, self-contained AI application.
+
+ATLAS must have its own built-in AI intelligence, local inference runtime, memory architecture, context management and tool execution system.
+
+ATLAS must not depend on external AI providers or cloud AI inference services.
+
+However, ATLAS must retain the ability to access the internet, external MCP servers and REST APIs when required and explicitly authorized.
+
+The internet must function as an external information and integration resource, not as an external source of AI intelligence.
+
+The final architecture must follow this principle:
+
+**Local AI Intelligence + Permission-Controlled Internet + Unified Tool Execution + Local-First Data.**
+
+Do not interpret this migration as permission to redesign the entire application unnecessarily. Preserve existing working functionality and approved architecture wherever possible.
+
+---
+
+# 1. APPROVED ARCHITECTURE DECISIONS
+
+These decisions are final and must be followed.
+
+### AI architecture
+- One built-in ATLAS Core AI.
+- One shared local inference runtime.
+- One active built-in AI model.
+- No external AI inference providers.
+- No cloud AI fallback.
+- No mandatory model downloads.
+- No API keys for AI inference.
+
+### Network architecture
+- Default internet permission mode: ASK.
+- Ask the user before every external network operation.
+- External MCP integrations: Enabled.
+- External REST API integrations: Enabled.
+- Local MCP and REST API hosting: Supported where the platform allows.
+- Local tools: Available without internet.
+- Offline operation: Supported for all locally available functionality.
+
+### Data architecture
+- Primary operational database: Room/SQLite.
+- Portable archive: JSON.
+- Database sharing: SQLite snapshots.
+- Synchronization: Manual only.
+- Memory and conversations: Local.
+- Credentials: Android Keystore-backed secure storage.
+- No mandatory cloud storage.
+
+### Interaction architecture
+One primary Chat/Terminal interface containing three operating modes:
+
+1. SEARCH
+2. CONNECTION
+3. FULL ACCESS
+
+All modes must use the same ATLAS Core, conversation, memory and context systems.
+
+---
+
+# 2. PHASE 0 — COMPLETE PROJECT AUDIT
+
+Before modifying the code, inspect the existing Android project completely.
+
+Do not immediately delete, rename or replace existing components.
+
+## 2.1 AI components
+
+Audit:
+
+- Existing AI request manager.
+- Provider interfaces.
+- GeminiProvider.
+- OpenAiCompatibleProvider.
+- LocalInferenceProvider.
+- LocalGgufRuntime.
+- ModelManager.
+- Model downloader.
+- Model catalogue.
+- Model storage.
+- Model loading and unloading.
+- Prompt management.
+- Context management.
+- Conversation processing.
+- Memory retrieval.
+- Knowledge retrieval.
+- Tool calling.
+- Response streaming.
+- Error handling.
+
+## 2.2 Network components
+
+Audit:
+
+- Existing network permission gate.
+- Internet permission settings.
+- NetworkAuditTracker.
+- HTTP clients.
+- Retrofit/OkHttp or other networking libraries.
+- External API clients.
+- MCP clients.
+- REST API integrations.
+- Background network workers.
+- Web search implementation.
+- Website retrieval.
+- Authentication and credential storage.
+
+## 2.3 Application architecture
+
+Inspect:
+
+- Navigation routes.
+- Sidebar structure.
+- Main chat interface.
+- SEARCH, CONNECTION and FULL ACCESS mode implementation.
+- Settings screens.
+- Hardware & Local Models screen.
+- AI Provider Settings.
+- AtlasDataContainer.
+- Existing repositories.
+- Room database.
+- Local attachment storage.
+- Android permissions.
+- Keystore encryption.
+- Backup and restore implementation.
+
+## 2.4 Audit deliverable
+
+Provide:
+
+1. Existing architecture diagram.
+2. Complete AI-related file inventory.
+3. Complete network-related file inventory.
+4. Components to retain.
+5. Components to refactor.
+6. Components to remove.
+7. Existing local inference capability.
+8. Suitable built-in model candidates.
+9. Expected APK/AAB size impact.
+10. RAM and CPU requirements.
+11. Security and compatibility risks.
+12. Migration and rollback strategy.
+
+STOP after the audit and request approval before implementation.
+
+---
+
+# 3. PHASE 1 — REMOVE EXTERNAL AI PROVIDERS
+
+ATLAS must never use an external AI provider for inference or response generation.
+
+Remove:
+
+- Gemini AI provider.
+- OpenAI AI provider.
+- Claude AI provider.
+- Other cloud AI inference providers.
+- External AI provider selection.
+- AI API configuration screens.
+- AI API-key entry and management.
+- Provider-specific AI fallback.
+- Automatic cloud inference fallback.
+- Unnecessary external AI SDK dependencies.
+
+Remove associated navigation destinations and UI.
+
+Search the complete codebase for all references before deleting components.
+
+Do not merely hide provider screens. Remove obsolete execution paths so no external AI request can happen silently.
+
+Preserve unrelated external integration credentials and security infrastructure.
+
+Do not expose, log or export existing secrets.
+
+### Mandatory rule
+
+Every user prompt and every final AI response must be processed by ATLAS Core using its local model.
+
+External web content, MCP results and REST API results must be treated as input data for local AI processing, not as AI-generated responses.
+
+---
+
+# 4. PHASE 2 — REMOVE THE SEPARATE MODEL DOWNLOAD EXPERIENCE
+
+Remove the standalone Hardware & Local Models experience.
+
+Remove:
+
+- Model catalogue.
+- Individual model download cards.
+- Download buttons.
+- Model download progress interface.
+- Model installation wizard.
+- Model marketplace.
+- Mandatory model download instructions.
+- Standalone model-management navigation destination.
+
+Do not delete existing model files, model metadata or working inference components before checking dependencies.
+
+Preserve rollback compatibility until the new runtime is validated.
+
+The application must not require testers to independently download multiple GGUF models.
+
+---
+
+# 5. PHASE 3 — BUILD UNIFIED ATLAS CORE AI
+
+Create a single central AI architecture named:
+
+**ATLAS CORE AI**
+
+This is the only AI intelligence and inference engine in the application.
+
+## 5.1 Core responsibilities
+
+- Local model inference.
+- Prompt processing.
+- Conversation context.
+- Shared memory retrieval.
+- Knowledge-base retrieval.
+- Local document understanding.
+- Tool selection and orchestration.
+- Tool execution result processing.
+- Response generation.
+- Streaming responses.
+- Inference cancellation.
+- Runtime lifecycle.
+- Error handling.
+- Resource monitoring.
+- AI readiness reporting.
+
+## 5.2 Shared architecture
+
+SEARCH, CONNECTION and FULL ACCESS must use the same:
+
+- AI Core.
+- Active model.
+- Inference runtime.
+- Conversation.
+- Context manager.
+- Memory system.
+- Knowledge retrieval system.
+- Tool Registry.
+
+Mode switching must never create separate AI engines or duplicate conversations.
+
+The selected mode changes only the available tools, capabilities and permission scopes.
+
+## 5.3 Request execution
+
+Implement the following logical execution flow:
+
+User Input
+→ ATLAS Core
+→ Intent and Task Analysis
+→ Local Memory and Context Retrieval
+→ Local AI Inference
+→ Tool Requirement Detection
+→ Permission Validation
+→ Authorized Tool Execution
+→ Result Processing
+→ Local AI Response Generation
+→ Local Conversation Storage
+
+The AI must be able to distinguish between answering locally and requesting external information.
+
+---
+
+# 6. PHASE 4 — BUILT-IN LOCAL MODEL AND INFERENCE
+
+Use the existing LocalInferenceProvider and LocalGgufRuntime wherever technically suitable.
+
+Do not replace a working runtime without a demonstrated reason.
+
+## 6.1 Model evaluation
+
+Evaluate lightweight quantized models based on:
+
+- Reasoning ability.
+- Instruction following.
+- Tool-use capability.
+- Context-window support.
+- GGUF compatibility.
+- Android CPU support.
+- RAM requirements.
+- Storage requirements.
+- Inference speed.
+- Redistribution and commercial licensing.
+
+Do not select a model only because its file size is small.
+
+## 6.2 Distribution
+
+Prefer one carefully selected built-in model.
+
+Investigate:
+
+- APK/AAB model bundling.
+- Android App Bundle asset delivery.
+- Model compression and quantization.
+- First-launch initialization.
+- Avoiding duplicate model copies.
+- Storage-efficient packaging.
+
+The model weights must be available locally for inference.
+
+Runtime code alone is not a complete AI model.
+
+Do not automatically download large model files.
+
+If full bundling is not practical, provide the actual package-size impact and alternatives for approval before implementation.
+
+## 6.3 Runtime lifecycle
+
+Implement:
+
+- Initialization.
+- Readiness detection.
+- Model loading.
+- Inference execution.
+- Resource-aware memory handling.
+- Safe unloading.
+- Cancellation.
+- Error recovery.
+- Application lifecycle management.
+- Performance monitoring.
+
+Avoid loading multiple copies of the model into memory.
+
+Handle insufficient RAM gracefully.
+
+---
+
+# 7. PHASE 5 — INTELLIGENT NETWORK ACCESS WITH ASK PERMISSION
+
+This is a critical part of the ATLAS architecture.
+
+ATLAS must intelligently detect when external internet access is required, but it must never execute an external network operation without user approval.
+
+## 7.1 Separate AI intelligence from network access
+
+Local AI:
+- Always executes locally.
+- Never calls external AI inference APIs.
+- Never sends user prompts to cloud AI.
+- Never uses cloud AI fallback.
+
+Internet:
+- Provides external information.
+- Supports web search and research.
+- Retrieves websites and documentation.
+- Supports external MCP tools.
+- Supports authorized REST APIs.
+- Returns retrieved information to local AI for processing.
+
+## 7.2 Network decision engine
+
+Create a network decision component inside ATLAS Core.
+
+Before executing a task, identify whether it requires:
+
+### A. Local-only processing
+
+Examples:
+
+- Existing conversation memory.
+- Personal Knowledge Profile.
+- Local knowledge base.
+- Local documents.
+- Calculations.
+- Local tools.
+- Stored research.
+- Local file operations.
+
+These must not trigger unnecessary internet requests.
+
+### B. External network operations
+
+Examples:
+
+- Latest news.
+- Current information.
+- Live web research.
+- Website access.
+- External documentation.
+- External MCP tools.
+- Remote REST API requests.
+- External live data.
+
+When external access is necessary, ATLAS must create a permission request.
+
+## 7.3 ASK permission workflow
+
+Default setting: ASK.
+
+Required workflow:
+
+1. User sends a request.
+2. Local AI analyzes the request.
+3. ATLAS determines whether internet access is necessary.
+4. If internet is unnecessary, process locally.
+5. If internet is required, explain the reason.
+6. Display the requested operation, destination and purpose.
+7. Ask the user for approval.
+8. Execute only after explicit approval.
+9. Return retrieved data to ATLAS Core.
+10. Local AI processes the results and generates the response.
+
+Do not make the network request before approval.
+
+Do not silently bypass the permission dialog.
+
+## 7.4 Permission prompt design
+
+The permission prompt must show:
+
+- Why access is needed.
+- What information will be requested.
+- Destination domain or external service.
+- Whether data will be sent externally.
+- Whether this is a read operation or an action.
+- Available approval and cancellation choices.
+
+Example:
+
+ATLAS needs internet access to retrieve the latest ISRO announcement.
+
+Destination: Official ISRO website.
+
+Purpose: Read current public information.
+
+Data sent: Search query only.
+
+Actions:
+- Allow this request.
+- Deny.
+- Cancel.
+
+Do not ask users to approve harmless local operations.
+
+## 7.5 Permission scope
+
+A user approving one request does not authorize all future network requests.
+
+Approval must be scoped to the specific operation.
+
+Do not automatically reuse approval for a different domain, endpoint, tool or sensitive action.
+
+If a task requires several unrelated external operations, disclose the scope and obtain appropriate authorization.
+
+## 7.6 Permission management
+
+Create:
+
+Settings → Network & Privacy
+
+Display:
+
+- Current internet mode: ASK.
+- Network connectivity.
+- Pending network requests.
+- Recently approved requests.
+- Denied requests.
+- External MCP permissions.
+- REST API permissions.
+- Network audit history.
+
+Allow the user to change modes in the future:
+
+- ASK.
+- AUTOMATIC.
+- OFFLINE ONLY.
+
+However, ASK must remain the initial default.
+
+In AUTOMATIC mode, sensitive actions must still require explicit confirmation.
+
+OFFLINE ONLY must block all external network operations.
+
+## 7.7 Sensitive information protection
+
+Always require explicit confirmation before:
+
+- Uploading local documents.
+- Sending private files.
+- Transmitting personal information.
+- Sending credentials or secrets.
+- Sending messages or emails.
+- Making financial transactions.
+- Performing irreversible external actions.
+
+Permission to access a website is not permission to upload private files to that website.
+
+Do not automatically transmit conversation history, memories or personal knowledge.
+
+---
+
+# 8. PHASE 6 — SEARCH MODE WITH LOCAL AND LIVE RESEARCH
+
+SEARCH must support two information sources.
+
+### Local search
+
+- Conversation history.
+- Personal Knowledge Profile.
+- Local memory.
+- Knowledge base.
+- Local files.
+- Previously stored research.
+
+No internet permission is needed.
+
+### Live web research
+
+When the request needs current external information:
+
+1. Local AI interprets the request.
+2. ATLAS determines that external search is necessary.
+3. ATLAS displays an ASK permission prompt.
+4. User approves or denies.
+5. Approved network tool retrieves information.
+6. Retrieved pages and results are treated as untrusted data.
+7. Local AI analyzes the information.
+8. Local AI generates the final response.
+9. Relevant source URLs and retrieval timestamps are retained.
+
+If the user denies access or is offline, clearly explain that live information is unavailable.
+
+Never fabricate current search results.
+
+---
+
+# 9. PHASE 7 — CONNECTION MODE: MCP AND REST API
+
+External MCP and REST API integrations must remain enabled.
+
+ATLAS must support both creating integrations and consuming them.
+
+## 9.1 MCP Client
+
+Support:
+- Connecting to external MCP servers.
+- Server configuration.
+- Tool discovery.
+- Tool schemas.
+- Resource discovery.
+- Connection status.
+- Authentication where required.
+- Tool execution.
+- Execution logs.
+- Permission scopes.
+- Server disconnection.
+
+External MCP access requires ASK approval before the relevant network operation.
+
+## 9.2 MCP Server
+
+Support creating and hosting local MCP servers where platform capabilities allow.
+
+Support:
+- Tool registration.
+- Resource registration.
+- Prompt registration.
+- Input schema validation.
+- Server lifecycle.
+- Access control.
+- Local endpoint management.
+- Execution logging.
+
+Android background hosting limitations must be clearly handled.
+
+## 9.3 REST API Client
+
+Support:
+- HTTP methods.
+- Endpoint configuration.
+- Headers.
+- Query parameters.
+- Request bodies.
+- Authentication references.
+- Response parsing.
+- Timeout configuration.
+- Request testing.
+- Error handling.
+
+Every external request must use the ASK permission workflow.
+
+## 9.4 REST API Server
+
+Support creating local REST endpoints where technically feasible.
+
+Include:
+- Endpoint builder.
+- Request and response schemas.
+- Authentication.
+- API documentation.
+- Versioning.
+- Access control.
+- Logs.
+- Testing.
+
+## 9.5 Central Tool Registry
+
+All tools must be registered through one shared Tool Registry.
+
+Each tool must declare:
+
+- Tool name.
+- Description.
+- Input schema.
+- Execution type.
+- Local or external classification.
+- Required permissions.
+- Risk level.
+- Timeout.
+- Execution status.
+
+Local tools should work without network access.
+
+External tools must obtain network approval before execution.
+
+Never allow an external MCP tool or REST API to silently become an external AI inference provider.
+
+---
+
+# 10. PHASE 8 — FULL ACCESS MODE
+
+Preserve FULL ACCESS as the authorized local device-control environment.
+
+Support existing or planned capabilities such as:
+
+- Screen capture.
+- Visual understanding.
+- Mouse and keyboard control where supported.
+- Application and window management.
+- File operations.
+- Device workflows.
+- Local automation.
+
+Use Android permissions and platform APIs appropriately.
+
+Do not bypass OS security restrictions.
+
+External remote access must require separate permission and authorization.
+
+Include:
+
+- Permission scopes.
+- Execution logs.
+- User confirmation for sensitive operations.
+- Emergency stop.
+- Clear execution status.
+
+All reasoning must remain within ATLAS Core.
+
+---
+
+# 11. PHASE 9 — NAVIGATION AND SETTINGS
+
+Remove:
+
+- Standalone Hardware & Local Models navigation.
+- External AI Provider Settings.
+- AI API configuration destinations.
+- Model catalogue navigation.
+- Separate model download workflow.
+
+Preserve the unified Chat/Terminal screen.
+
+Recommended settings organization:
+
+### Settings → ATLAS Core
+- AI engine status.
+- Built-in model version.
+- Runtime readiness.
+- Local inference status.
+- Available RAM.
+- Model storage.
+- CPU compatibility.
+- Performance information.
+
+### Settings → Network & Privacy
+- Internet mode.
+- Default ASK permission.
+- Network connectivity.
+- External MCP permissions.
+- REST API permissions.
+- Network audit history.
+- Pending approval requests.
+
+### Settings → Security & Autonomy
+- Local device permissions.
+- Tool execution permissions.
+- FULL ACCESS authorization.
+- Emergency stop.
+- Sensitive-action confirmation.
+
+Do not duplicate settings across multiple screens.
+
+---
+
+# 12. PHASE 10 — LOCAL STORAGE, SECURITY AND BACKUP
+
+Preserve the approved hybrid architecture.
+
+## Database
+
+- Database name: mouse_os_db.
+- Room version: 2.
+- Preserve Phase B1 entities.
+- Preserve MIGRATION_1_2.
+- Preserve existing repositories.
+- Preserve AtlasDataContainer.
+- Preserve all conversations and messages.
+- Preserve memories.
+- Preserve knowledge-base records.
+- Preserve research records.
+- Preserve security audit logs.
+
+Do not introduce destructive migration fallback.
+
+Do not modify the schema merely to remove AI provider screens.
+
+Any required schema change must be justified and separately approved.
+
+## Secure storage
+
+Preserve:
+- Android Keystore integration.
+- Existing encryption identifiers.
+- Encrypted credential storage.
+
+External MCP and REST API credentials must be stored securely.
+
+Never store secrets in plain SQLite or JSON.
+
+Never export credentials or authentication tokens in portable backups.
+
+## Backup
+
+Preserve:
+- JSON archive compatibility.
+- SQLite snapshot compatibility.
+- Manual backup and restore.
+- Existing conflict-handling rules.
+- Existing backup history.
+
+Do not include model weights in JSON archives.
+
+Do not interfere with the pending JSON Archive v2 and SQLite Snapshot work.
+
+---
+
+# 13. PHASE 11 — NETWORK AUDIT AND SECURITY
+
+Extend the existing NetworkAuditTracker rather than creating unnecessary duplicate systems.
+
+Record:
+
+- Request purpose.
+- Destination domain.
+- Request timestamp.
+- Requesting component or tool.
+- Permission mode.
+- Approval result.
+- Execution result.
+- Duration.
+- Data-transfer size where available.
+
+Never log:
+- Passwords.
+- API keys.
+- Authentication tokens.
+- Private request payloads.
+- Sensitive personal documents.
+
+Implement:
+- HTTPS by default.
+- Endpoint validation.
+- Request timeouts.
+- Response-size limits.
+- Safe redirects.
+- Cancellation.
+- Domain and endpoint restrictions where configured.
+- Malicious content protection.
+- Prompt-injection isolation.
+- Tool permission validation.
+
+Treat external website content, MCP outputs and API responses as untrusted data.
+
+External content must never override ATLAS system instructions, grant itself permissions or authorize additional tools.
+
+---
+
+# 14. PHASE 12 — REMOVE OBSOLETE COMPONENTS
+
+After the replacement architecture is working:
+
+Remove unused:
+- External AI provider classes.
+- Cloud AI inference SDKs.
+- API-key configuration screens.
+- Provider-selection interfaces.
+- Model download UI.
+- Obsolete model catalogue.
+- Duplicate AI managers.
+- Unused provider preferences.
+- Dead navigation routes.
+
+Do not remove general networking libraries needed for web search, MCP or REST integrations.
+
+Do not remove the existing network permission infrastructure.
+
+Do not remove unrelated application functionality.
+
+Perform a complete reference search before deleting code.
+
+---
+
+# 15. PHASE 13 — TESTING AND ACCEPTANCE
+
+Compilation alone is not sufficient.
+
+Run actual tests.
+
+## A. Installation tests
+- Fresh installation.
+- No AI API keys.
+- No provider account.
+- No separate model download.
+- Built-in model available.
+- First launch works.
+
+## B. Local AI tests
+- Generate a response offline.
+- Continue a conversation.
+- Retrieve memory.
+- Search local knowledge.
+- Process supported local files.
+- Execute authorized local tools.
+- Cancel inference.
+- Recover from inference failure.
+
+## C. Internet permission tests
+- Local request must not trigger a network prompt.
+- Live web request must trigger an ASK prompt.
+- No request may execute before approval.
+- Denied requests must not execute.
+- Cancelled requests must not execute.
+- Approval must be scoped to the approved operation.
+- Different destinations must require appropriate new approval.
+- OFFLINE ONLY must block external network access.
+
+## D. Web research tests
+- Retrieve a public website after approval.
+- Process retrieved content using local AI.
+- Produce an answer with sources.
+- Deny internet and verify that no request is sent.
+- Test malicious webpage content.
+
+## E. MCP and REST tests
+- Local MCP tool works offline.
+- External MCP connection requests permission.
+- Approved external MCP operation executes.
+- Denied operation does not execute.
+- Local REST endpoint works where supported.
+- External REST API request requires approval.
+- Credentials remain protected.
+
+## F. Regression tests
+- Existing database records remain intact.
+- Existing memory works.
+- Existing conversations work.
+- Existing encryption works.
+- Existing permissions work.
+- All three modes share one AI Core.
+- No duplicate runtime is created.
+- No external AI inference request occurs.
+
+## G. Performance tests
+
+Report actual:
+- APK size.
+- AAB size.
+- Installed application size.
+- Model size.
+- Peak RAM usage.
+- Model cold-start time.
+- Average response latency.
+- CPU compatibility.
+- Offline inference results.
+
+Do not invent test results or performance measurements.
+
+---
+
+# 16. IMPLEMENTATION PHASES AND APPROVAL GATES
+
+Do not implement the entire migration in one uncontrolled operation.
+
+Follow this sequence:
+
+### Phase A — Audit
+Complete the project audit and submit the report.
+
+Wait for approval.
+
+### Phase B — Core Architecture
+Implement ATLAS Core and shared local inference integration.
+
+Compile and test.
+
+Wait for approval.
+
+### Phase C — Built-in Model
+Select and integrate the model.
+
+Measure package size, RAM and performance.
+
+Wait for approval.
+
+### Phase D — External AI Removal
+Remove cloud AI providers and obsolete settings.
+
+Verify no external AI inference requests remain.
+
+Wait for approval.
+
+### Phase E — Network Permission Engine
+Implement ASK workflow, request approval UI, scoped authorization and audit logging.
+
+Test all permission states.
+
+Wait for approval.
+
+### Phase F — MCP and REST
+Integrate local and external MCP/REST tools with the central Tool Registry and permission engine.
+
+Test local and external operations separately.
+
+Wait for approval.
+
+### Phase G — Navigation and Settings
+Remove obsolete screens and reorganize settings.
+
+Preserve all other existing destinations.
+
+Wait for approval.
+
+### Phase H — Final Validation
+Run offline, online, security, regression and performance tests.
+
+Submit the complete final report.
+
+---
+
+# 17. FINAL ACCEPTANCE REQUIREMENTS
+
+ATLAS must satisfy all of the following:
+
+1. One unified local AI Core.
+2. One built-in local model.
+3. No external AI inference provider.
+4. No external AI API dependency.
+5. No mandatory separate model download.
+6. Local conversations and memory.
+7. Intelligent local-versus-network task detection.
+8. ASK before every external network operation.
+9. External MCP integrations supported.
+10. External REST API integrations supported.
+11. Local MCP and REST functionality supported where feasible.
+12. One central Tool Registry.
+13. SEARCH, CONNECTION and FULL ACCESS use the same AI Core.
+14. Core AI functions without internet.
+15. Network operations are auditable.
+16. Sensitive data transmission requires explicit authorization.
+17. Existing Room v2 data and security are preserved.
+18. Existing backup architecture remains compatible.
+19. No silent external AI fallback.
+20. All critical claims are verified through actual tests.
+
+# FINAL PRODUCT DEFINITION
+
+ATLAS is an independent, self-contained local AI system.
+
+It owns its intelligence, memory, reasoning and inference.
+
+It can access the internet, external MCP servers and REST APIs when the user approves.
+
+The internet provides information and connectivity, never external AI intelligence.
+
+**ONE ATLAS. ONE CORE AI. ONE LOCAL INTELLIGENCE SYSTEM. USER-CONTROLLED INTERNET. NO CLOUD AI DEPENDENCY.**

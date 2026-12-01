@@ -1,27 +1,18 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material3.Divider
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -39,7 +30,6 @@ import com.example.ui.theme.AmberSecondary
 import com.example.ui.theme.BorderSubtle
 import com.example.ui.theme.CyanPrimary
 import com.example.ui.theme.CyanPrimaryContainer
-import com.example.ui.theme.SurfaceDark
 import com.example.ui.theme.SurfaceVariantDark
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
@@ -56,7 +46,6 @@ fun AboutScreen(modifier: Modifier = Modifier) {
             .padding(16.dp)
             .testTag("about_screen")
     ) {
-        // Hero Emblem
         Box(
             modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
             contentAlignment = Alignment.Center
@@ -70,7 +59,7 @@ fun AboutScreen(modifier: Modifier = Modifier) {
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "MOUSE",
+                        text = "ATLAS",
                         style = MaterialTheme.typography.titleMedium.copy(
                             fontWeight = FontWeight.Bold,
                             fontFamily = FontFamily.Monospace,
@@ -81,12 +70,12 @@ fun AboutScreen(modifier: Modifier = Modifier) {
                 }
                 Spacer(modifier = Modifier.height(12.dp))
                 Text(
-                    text = "My Own Ultimate Smart Entity",
+                    text = "Autonomous Thinking, Learning and Adaptive System",
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                     color = TextPrimary
                 )
                 Text(
-                    text = "Complete AI Personal Assistant (v1.0 Native Android)",
+                    text = "Self-Contained On-Device AI System (Native Android)",
                     style = MaterialTheme.typography.bodySmall,
                     color = CyanPrimary
                 )
@@ -95,7 +84,6 @@ fun AboutScreen(modifier: Modifier = Modifier) {
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        // Core Operating Principles
         Text(
             text = "CORE OPERATING PRINCIPLES",
             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, letterSpacing = 1.sp),
@@ -104,8 +92,8 @@ fun AboutScreen(modifier: Modifier = Modifier) {
         Spacer(modifier = Modifier.height(8.dp))
 
         PrincipleCard(
-            title = "1. Offline-First by Default",
-            body = "Internet access is strictly OFF by default. MOUSE never makes unauthorized background network requests without explicit owner consent.",
+            title = "1. Self-Contained Local Intelligence",
+            body = "All AI reasoning runs on-device using ATLAS Core AI and the built-in quantized GGUF runtime with zero external AI APIs, cloud inference, or API keys.",
             accentColor = AmberSecondary
         )
 
@@ -113,7 +101,7 @@ fun AboutScreen(modifier: Modifier = Modifier) {
 
         PrincipleCard(
             title = "2. One Central Identity",
-            body = "MOUSE is a single continuous entity with unified memory, personality, and context across all underlying local or cloud AI models.",
+            body = "ATLAS maintains one continuous identity, memory vault, and knowledge base shared seamlessly across SEARCH, CONNECTION, and FULL ACCESS.",
             accentColor = CyanPrimary
         )
 
@@ -121,7 +109,7 @@ fun AboutScreen(modifier: Modifier = Modifier) {
 
         PrincipleCard(
             title = "3. Strict Honesty & Non-Hallucination",
-            body = "MOUSE never pretends a web search occurred when it did not, never claims an offline answer was from an online model, and communicates all technical limitations honestly.",
+            body = "ATLAS never pretends a web search occurred when it did not, never routes prompts to external clouds, and reports runtime limitations transparently.",
             accentColor = AccentGreen
         )
 
@@ -129,13 +117,12 @@ fun AboutScreen(modifier: Modifier = Modifier) {
 
         PrincipleCard(
             title = "4. Hardware-Backed Owner Security",
-            body = "Sensitive credentials are saved in the AndroidKeyStore using AES-256-GCM hardware encryption. Operating modes ensure sensitive tasks always require user confirmation.",
+            body = "Sensitive tool credentials are protected by AndroidKeyStore (AES-256-GCM). Autonomy policies ensure sensitive device actions require owner confirmation.",
             accentColor = VioletTertiary
         )
 
         Spacer(modifier = Modifier.height(24.dp))
 
-        // Technology Architecture
         Text(
             text = "TECHNICAL ARCHITECTURE",
             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, letterSpacing = 1.sp),
@@ -152,10 +139,10 @@ fun AboutScreen(modifier: Modifier = Modifier) {
             Column(modifier = Modifier.padding(14.dp)) {
                 TechRow("Language", "100% Native Kotlin (Coroutines & Flow)")
                 TechRow("UI Toolkit", "Jetpack Compose (Material 3 Dynamic System)")
-                TechRow("Local Persistence", "Room SQLite Database with Reactive DAOs")
+                TechRow("Local Persistence", "Room SQLite v2 Database with FTS4 Reactive DAOs")
                 TechRow("Credential Security", "AndroidKeyStore (AES-256-GCM Hardware-Backed)")
-                TechRow("Modular AI Engine", "MouseEngine (Layer A Retrieval + Layer B Hardware/Local AI + Layer C Routing)")
-                TechRow("Online Adapters", "Google Gemini 1.5 Flash & OpenAI-Compatible REST")
+                TechRow("ATLAS Core AI", "Built-in SmolLM2 360M Q4_K_M (llama.cpp / libjllama.so) + Local Knowledge Retrieval")
+                TechRow("External AI Providers", "None (100% Self-Contained)")
             }
         }
 

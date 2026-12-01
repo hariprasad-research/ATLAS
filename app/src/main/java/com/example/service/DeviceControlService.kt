@@ -55,8 +55,17 @@ class DeviceControlService(
         actionType: String,
         isSensitive: Boolean,
         action: () -> Unit
-    ) = withContext(Dispatchers.Main) {
+    ) {
         val mode = autonomyController.mode.value
+        if (autonomyController.isEmergencyStopped()) {
+            logSecurityAction(
+                actionType,
+                mode,
+                "BLOCKED",
+                "$title blocked: ATLAS Emergency Stop is engaged."
+            )
+            return
+        }
         val needsConfirm = autonomyController.requiresUserConfirmation(isSensitive)
 
         if (needsConfirm) {
@@ -68,8 +77,16 @@ class DeviceControlService(
                     actionType = actionType,
                     isSensitive = isSensitive,
                     onConfirm = {
-                        action()
-                        logSecurityAction(actionType, mode, "CONFIRMED_BY_USER", "$title executed after owner confirmation.")
+                        if (autonomyController.isEmergencyStopped()) {
+                            logSecurityAction(actionType, mode, "BLOCKED", "$title aborted: Emergency Stop engaged.")
+                        } else {
+                            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                                action()
+                            } else {
+                                withContext(Dispatchers.Main.immediate) { action() }
+                            }
+                            logSecurityAction(actionType, mode, "CONFIRMED_BY_USER", "$title executed after owner confirmation.")
+                        }
                     },
                     onCancel = {
                         logSecurityAction(actionType, mode, "BLOCKED", "$title cancelled by owner.")
@@ -78,7 +95,11 @@ class DeviceControlService(
             )
         } else {
             // Auto execute in autonomous mode or non-sensitive intelligent mode
-            action()
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                action()
+            } else {
+                withContext(Dispatchers.Main.immediate) { action() }
+            }
             logSecurityAction(actionType, mode, "AUTHORIZED", "$title executed automatically under $mode mode.")
         }
     }

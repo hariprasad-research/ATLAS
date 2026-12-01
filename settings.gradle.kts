@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "MOUSE"
+rootProject.name = "ATLAS"
 
 include(":app")

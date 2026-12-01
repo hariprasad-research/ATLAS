@@ -247,7 +247,7 @@ fun MemoryItemCard(memory: MemoryEntity, onDelete: () -> Unit) {
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Importance: ${"★".repeat(memory.importance)}${"☆".repeat(5 - memory.importance)}",
+                    text = "Importance: ${"★".repeat(memory.importance)}${"☆".repeat(5 - memory.importance)} • Mode: ${memory.sourceMode}",
                     style = MaterialTheme.typography.labelSmall,
                     color = AmberSecondary
                 )
