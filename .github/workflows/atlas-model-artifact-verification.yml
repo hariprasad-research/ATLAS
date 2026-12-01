@@ -23,10 +23,11 @@ jobs:
     permissions: {}
     env:
       PREFERRED_REPO: ${{ inputs.preferred_repo }}
-      TMP_MODEL_DIR: ${{ runner.temp }}/atlas-model-verify
 
     steps:
       - name: Verify HF metadata, binary checksum, GGUF structure, and licensing
+        env:
+          TMP_MODEL_DIR: ${{ runner.temp }}/atlas-model-verify
         run: |
           mkdir -p "$TMP_MODEL_DIR"
           python3 - << 'PYEOF'
@@ -1457,4 +1458,6 @@ jobs:
 
       - name: Clean up temporary verification files
         if: always()
+        env:
+          TMP_MODEL_DIR: ${{ runner.temp }}/atlas-model-verify
         run: rm -rf "$TMP_MODEL_DIR"
