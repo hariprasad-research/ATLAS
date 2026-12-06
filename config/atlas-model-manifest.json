@@ -1,0 +1,32 @@
+{
+  "manifestVersion": 1,
+  "modelId": "smollm2_360m",
+  "modelVersion": "1.0.0",
+  "name": "SmolLM2 360M Instruct",
+  "displayName": "ATLAS Core SmolLM2 360M",
+  "family": "SmolLM2",
+  "parameterCount": "360M",
+  "filename": "smollm2_360m.gguf",
+  "originalFilename": "SmolLM2-360M-Instruct-Q4_K_M.gguf",
+  "assetPath": "models/smollm2_360m.gguf",
+  "sourceRepository": "bartowski/SmolLM2-360M-Instruct-GGUF",
+  "upstreamBaseRepository": "HuggingFaceTB/SmolLM2-360M-Instruct",
+  "immutableCommit": "7be6f65f1db715fe5dc5a4634c0d459b4eed42ec",
+  "pinnedUrl": "https://huggingface.co/bartowski/SmolLM2-360M-Instruct-GGUF/resolve/7be6f65f1db715fe5dc5a4634c0d459b4eed42ec/SmolLM2-360M-Instruct-Q4_K_M.gguf",
+  "fileSizeBytes": 270590880,
+  "sha256": "2fa3f013dcdd7b99f9b237717fa0b12d75bbb89984cc1274be1471a465bac9c2",
+  "ggufVersion": 3,
+  "architecture": "llama",
+  "quantization": "Q4_K_M",
+  "contextLength": 8192,
+  "chatTemplate": "ChatML compatible",
+  "license": "Apache-2.0",
+  "minRamMb": 850,
+  "storageMarginBytes": 67108864,
+  "supportedDeliveryMethods": [
+    "APK_ASSET",
+    "PLAY_ASSET_DELIVERY"
+  ],
+  "playAssetPackName": "smollm2_model",
+  "playAssetPackDeliveryType": "install-time"
+}

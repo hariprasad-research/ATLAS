@@ -5,11 +5,14 @@ import android.content.Context
 import android.os.Environment
 import android.os.StatFs
 import android.util.Log
+import com.example.security.PermissionGate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import net.ladenthin.llama.GgufInspector
 import java.io.File
@@ -30,17 +33,23 @@ enum class ModelRuntimeStatus {
 }
 
 data class ManagedModel(
-    val id: String = BUILTIN_MODEL_ID,
-    val name: String = BUILTIN_MODEL_NAME,
-    val family: String = "SmolLM2",
+    val id: String = AtlasModelManifest.canonical.modelId,
+    val modelVersion: String = AtlasModelManifest.canonical.modelVersion,
+    val name: String = AtlasModelManifest.canonical.displayName,
+    val family: String = AtlasModelManifest.canonical.family,
     val architecture: String = "Llama",
-    val parameterCount: String = "360M",
-    val quantization: String = "Q4_K_M",
-    val fileSizeBytes: Long = BUILTIN_MODEL_SIZE_BYTES,
-    val minRamMb: Long = BUILTIN_MIN_RAM_MB,
-    val assetPath: String = BUILTIN_ASSET_PATH,
-    val expectedSha256: String = BUILTIN_EXPECTED_SHA256,
-    val license: String = "Apache-2.0",
+    val parameterCount: String = AtlasModelManifest.canonical.parameterCount,
+    val quantization: String = AtlasModelManifest.canonical.quantization,
+    val fileSizeBytes: Long = AtlasModelManifest.canonical.fileSizeBytes,
+    val minRamMb: Long = AtlasModelManifest.canonical.minRamMb,
+    val storageMarginBytes: Long = AtlasModelManifest.canonical.storageMarginBytes,
+    val assetPath: String = AtlasModelManifest.canonical.assetPath,
+    val expectedSha256: String = AtlasModelManifest.canonical.sha256,
+    val license: String = AtlasModelManifest.canonical.license,
+    val sourceRepository: String = AtlasModelManifest.canonical.sourceRepository,
+    val immutableCommit: String = AtlasModelManifest.canonical.immutableCommit,
+    val deliveryMethod: ModelDeliveryMethod? = null,
+    val sourceDetail: String? = null,
     val status: ModelRuntimeStatus = ModelRuntimeStatus.READY_STANDBY,
     val provisionedBytes: Long = 0L,
     val actualSha256: String? = null,
@@ -58,24 +67,45 @@ data class ManagedModel(
     val lastError: String? = null
 ) {
     companion object {
-        const val BUILTIN_MODEL_ID = "smollm2_360m"
-        const val BUILTIN_MODEL_NAME = "ATLAS Core SmolLM2 360M"
-        const val BUILTIN_MODEL_SIZE_BYTES = 270_590_880L
-        const val BUILTIN_MIN_RAM_MB = 850L
-        const val BUILTIN_ASSET_PATH = "models/smollm2_360m.gguf"
-        const val BUILTIN_EXPECTED_SHA256 = "2fa3f013dcdd7b99f9b237717fa0b12d75bbb89984cc1274be1471a465bac9c2"
+        val BUILTIN_MODEL_ID: String get() = AtlasModelManifest.canonical.modelId
+        val BUILTIN_MODEL_NAME: String get() = AtlasModelManifest.canonical.displayName
+        val BUILTIN_MODEL_SIZE_BYTES: Long get() = AtlasModelManifest.canonical.fileSizeBytes
+        val BUILTIN_MIN_RAM_MB: Long get() = AtlasModelManifest.canonical.minRamMb
+        val BUILTIN_STORAGE_MARGIN_BYTES: Long get() = AtlasModelManifest.canonical.storageMarginBytes
+        val BUILTIN_ASSET_PATH: String get() = AtlasModelManifest.canonical.assetPath
+        val BUILTIN_EXPECTED_SHA256: String get() = AtlasModelManifest.canonical.sha256
     }
 }
 
 /**
- * Manages the single built-in ATLAS CORE GGUF model bundled inside app assets.
- * Zero external download URLs or remote model repositories are present.
+ * Manages the single verified ATLAS CORE GGUF model provisioned through the unified
+ * [ModelAssetSource] abstraction (APK bundled asset or Play Asset Delivery install-time pack).
+ * Operates strictly offline with atomic `.part` extraction, descriptor sync, and fail-closed checks.
  */
 class LocalModelManager(
     private val context: Context,
-    val runtime: LocalGgufRuntime = LocalGgufRuntime.getInstance()
+    val runtime: LocalGgufRuntime = LocalGgufRuntime.getInstance(),
+    val manifest: AtlasModelManifest = AtlasModelManifest.canonical,
+    private val assetSource: ModelAssetSource = HybridModelAssetSource.createDefault(context),
+    private val emergencyStopChecker: () -> Boolean = {
+        runCatching { PermissionGate.getInstance(context).isEmergencyStopped() }.getOrDefault(false)
+    }
 ) {
+    private data class VerifiedFileStamp(
+        val byteLength: Long,
+        val lastModifiedMs: Long,
+        val sha256: String
+    )
+
     private val modelsDir: File = File(context.filesDir, "models").apply { if (!exists()) mkdirs() }
+    private val provisioningMutex = Mutex()
+
+    @Volatile
+    private var verifiedStamp: VerifiedFileStamp? = null
+
+    init {
+        cleanupLeftoverTempFiles()
+    }
 
     private val _builtInModelState = MutableStateFlow(inspectInitialState())
     val builtInModelState: StateFlow<ManagedModel> = _builtInModelState.asStateFlow()
@@ -83,24 +113,73 @@ class LocalModelManager(
     val isReadyForInference: Boolean
         get() = runtime.isModelLoaded
 
-    fun getBuiltInModelFile(): File = File(modelsDir, "${ManagedModel.BUILTIN_MODEL_ID}.gguf")
+    fun getBuiltInModelFile(): File = File(modelsDir, manifest.filename)
+
+    fun getTempPartFile(): File = File(modelsDir, "${manifest.modelId}.gguf.part")
+
+    private fun getBackupSwapFile(): File = File(modelsDir, "${manifest.modelId}.gguf.bak")
+
+    private fun cleanupLeftoverTempFiles() {
+        runCatching {
+            val partFile = getTempPartFile()
+            if (partFile.exists()) partFile.delete()
+            val bakFile = getBackupSwapFile()
+            if (bakFile.exists()) bakFile.delete()
+        }
+    }
+
+    private fun defaultManagedModel(): ManagedModel = ManagedModel(
+        id = manifest.modelId,
+        modelVersion = manifest.modelVersion,
+        name = manifest.displayName,
+        family = manifest.family,
+        parameterCount = manifest.parameterCount,
+        quantization = manifest.quantization,
+        fileSizeBytes = manifest.fileSizeBytes,
+        minRamMb = manifest.minRamMb,
+        storageMarginBytes = manifest.storageMarginBytes,
+        assetPath = manifest.assetPath,
+        expectedSha256 = manifest.sha256,
+        license = manifest.license,
+        sourceRepository = manifest.sourceRepository,
+        immutableCommit = manifest.immutableCommit
+    )
 
     fun hasLoadableModelSource(): Boolean {
         val file = getBuiltInModelFile()
-        return assetExists() || (file.exists() && file.length() == ManagedModel.BUILTIN_MODEL_SIZE_BYTES)
+        val diskValid = file.exists() &&
+            file.length() == manifest.fileSizeBytes &&
+            validateParsedHeader(inspectGgufHeader(file)) == null
+        return probeAssetNow() is ModelAssetProbe.Available || diskValid
     }
+
+    private fun probeAssetNow(): ModelAssetProbe = assetSource.probeNow(manifest)
+
+    private suspend fun probeAssetSuspend(): ModelAssetProbe = assetSource.probe(manifest)
 
     private fun inspectInitialState(): ManagedModel {
         val file = getBuiltInModelFile()
-        val hasAsset = assetExists()
+        val probe = probeAssetNow()
+        val base = defaultManagedModel().copy(
+            deliveryMethod = (probe as? ModelAssetProbe.Available)?.deliveryMethod,
+            sourceDetail = when (probe) {
+                is ModelAssetProbe.Available -> probe.detail
+                is ModelAssetProbe.Pending -> probe.detail
+                is ModelAssetProbe.Unavailable -> probe.reason
+            }
+        )
+
         return if (file.exists()) {
             val len = file.length()
             val parsedHeader = inspectGgufHeader(file)
-            val sizeValid = len == ManagedModel.BUILTIN_MODEL_SIZE_BYTES
+            val headerFailure = validateParsedHeader(parsedHeader)
+            val sizeValid = len == manifest.fileSizeBytes
             val isLoaded = runtime.activeModelPath == file.absolutePath
             when {
-                !parsedHeader.isValid || !sizeValid -> {
-                    ManagedModel(
+                headerFailure != null || !sizeValid -> {
+                    val reason = headerFailure
+                        ?: "Corrupt or incomplete GGUF file on disk ($len / ${manifest.fileSizeBytes} bytes)."
+                    base.copy(
                         status = ModelRuntimeStatus.ERROR,
                         provisionedBytes = len,
                         isChecksumVerified = false,
@@ -108,53 +187,54 @@ class LocalModelManager(
                         tensorCount = parsedHeader.tensorCount,
                         contextLength = parsedHeader.contextLength,
                         detectedArchitecture = parsedHeader.architecture,
-                        lastError = "Corrupt or incomplete GGUF file on disk ($len / ${ManagedModel.BUILTIN_MODEL_SIZE_BYTES} bytes, headerValid=${parsedHeader.isValid})."
+                        lastError = reason
                     )
                 }
-                isLoaded && runtime.isActivelyGenerating -> ManagedModel(
+                isLoaded && runtime.isActivelyGenerating -> base.copy(
                     status = ModelRuntimeStatus.ACTIVELY_GENERATING,
                     provisionedBytes = len,
                     ggufVersion = parsedHeader.version,
                     tensorCount = parsedHeader.tensorCount,
                     contextLength = parsedHeader.contextLength,
-                    detectedArchitecture = parsedHeader.architecture ?: "Llama"
+                    detectedArchitecture = parsedHeader.architecture ?: base.architecture
                 )
-                isLoaded -> ManagedModel(
+                isLoaded -> base.copy(
                     status = ModelRuntimeStatus.LOADED_ACTIVE,
                     provisionedBytes = len,
                     ggufVersion = parsedHeader.version,
                     tensorCount = parsedHeader.tensorCount,
                     contextLength = parsedHeader.contextLength,
-                    detectedArchitecture = parsedHeader.architecture ?: "Llama"
+                    detectedArchitecture = parsedHeader.architecture ?: base.architecture
                 )
-                else -> ManagedModel(
+                else -> base.copy(
                     status = ModelRuntimeStatus.READY_STANDBY,
                     provisionedBytes = len,
                     ggufVersion = parsedHeader.version,
                     tensorCount = parsedHeader.tensorCount,
                     contextLength = parsedHeader.contextLength,
-                    detectedArchitecture = parsedHeader.architecture ?: "Llama"
+                    detectedArchitecture = parsedHeader.architecture ?: base.architecture
                 )
             }
-        } else if (hasAsset) {
-            ManagedModel(status = ModelRuntimeStatus.READY_STANDBY)
         } else {
-            ManagedModel(
-                status = ModelRuntimeStatus.UNAVAILABLE_DEGRADED,
-                lastError = "GGUF model unavailable: ${ManagedModel.BUILTIN_ASSET_PATH} asset is absent. Degraded Local Knowledge Mode active."
-            )
+            when (probe) {
+                is ModelAssetProbe.Available -> base.copy(status = ModelRuntimeStatus.READY_STANDBY)
+                is ModelAssetProbe.Pending -> base.copy(
+                    status = ModelRuntimeStatus.UNAVAILABLE_DEGRADED,
+                    lastError = probe.detail
+                )
+                is ModelAssetProbe.Unavailable -> base.copy(
+                    status = ModelRuntimeStatus.UNAVAILABLE_DEGRADED,
+                    lastError = "GGUF model unavailable (${probe.reason}). Degraded Local Knowledge Mode active."
+                )
+            }
         }
     }
 
+    /**
+     * Checks specifically whether the standalone APK asset exists at [AtlasModelManifest.assetPath].
+     */
     fun assetExists(): Boolean {
-        return try {
-            val dir = ManagedModel.BUILTIN_ASSET_PATH.substringBeforeLast("/", "")
-            val fileName = ManagedModel.BUILTIN_ASSET_PATH.substringAfterLast("/")
-            val list = context.assets.list(dir)
-            list?.contains(fileName) == true
-        } catch (_: Exception) {
-            false
-        }
+        return ApkAssetModelSource(context).probeNow(manifest) is ModelAssetProbe.Available
     }
 
     fun checkHardwareCompatibility(): Pair<Boolean, String> {
@@ -166,7 +246,7 @@ class LocalModelManager(
         val memInfo = ActivityManager.MemoryInfo()
         actManager.getMemoryInfo(memInfo)
         val availRamMb = memInfo.availMem / (1024 * 1024)
-        val minRam = _builtInModelState.value.minRamMb
+        val minRam = manifest.minRamMb
 
         return if (availRamMb < minRam) {
             Pair(false, "Low RAM: ${availRamMb} MB available (Recommended: >= ${minRam} MB).")
@@ -176,10 +256,10 @@ class LocalModelManager(
     }
 
     fun checkStorageAvailability(): Pair<Boolean, String> {
-        val modelSize = _builtInModelState.value.fileSizeBytes
+        val modelSize = manifest.fileSizeBytes
         val stat = StatFs(Environment.getDataDirectory().path)
         val freeBytes = stat.availableBlocksLong * stat.blockSizeLong
-        val requiredBytes = modelSize + (64L * 1024 * 1024) // 64 MB buffer
+        val requiredBytes = modelSize + manifest.storageMarginBytes
 
         val freeMb = freeBytes / (1024 * 1024)
         val requiredMb = requiredBytes / (1024 * 1024)
@@ -187,31 +267,60 @@ class LocalModelManager(
         return if (freeBytes < requiredBytes) {
             Pair(false, "Insufficient internal storage: ${freeMb} MB free < ${requiredMb} MB required.")
         } else {
-            Pair(true, "Storage OK: ${freeMb} MB free (Built-in model: ${modelSize / (1024 * 1024)} MB).")
+            Pair(true, "Storage OK: ${freeMb} MB free (Required: ${requiredMb} MB including ${manifest.storageMarginBytes / (1024 * 1024)} MB safety margin).")
         }
     }
 
     /**
-     * Ensures the built-in GGUF model asset is unpacked atomically from APK assets to filesDir/models/
-     * and integrity-checked via SHA-256 and GGUF header inspection. Runs 100% offline.
-     * Never returns a corrupt, truncated, or checksum-mismatched file.
+     * Ensures the canonical GGUF model asset is available in `filesDir/models/`, unpacked atomically
+     * from the active [ModelAssetSource] (APK asset or Play Asset Delivery install-time pack), synced to disk,
+     * and verified via exact size, GGUF v3 header inspection, and SHA-256 before being exposed to [LocalGgufRuntime].
+     * Strictly offline and protected against concurrent provisioning races.
      */
     suspend fun ensureModelProvisioned(verifyHash: Boolean = true): File? = withContext(Dispatchers.IO) {
+        provisioningMutex.withLock {
+            ensureModelProvisionedLocked(verifyHash)
+        }
+    }
+
+    private suspend fun ensureModelProvisionedLocked(verifyHash: Boolean): File? {
+        if (emergencyStopChecker()) {
+            if (runtime.isModelLoaded) {
+                runtime.unloadModel()
+            }
+            _builtInModelState.update {
+                it.copy(
+                    status = ModelRuntimeStatus.ERROR,
+                    lastError = "Blocked by ATLAS Emergency Stop: model provisioning halted."
+                )
+            }
+            return null
+        }
+
+        cleanupLeftoverTempFiles()
+
         val targetFile = getBuiltInModelFile()
+        val initialProbe = probeAssetSuspend()
+
         if (targetFile.exists()) {
             val len = targetFile.length()
             val header = inspectGgufHeader(targetFile)
-            val sizeValid = len == ManagedModel.BUILTIN_MODEL_SIZE_BYTES
-            if (!header.isValid || !sizeValid) {
-                val corruptMsg = "Corrupt or truncated GGUF file detected ($len / ${ManagedModel.BUILTIN_MODEL_SIZE_BYTES} bytes, headerValid=${header.isValid})."
-                if (assetExists()) {
-                    Log.w(TAG, "$corruptMsg Deleting corrupt copy before clean asset extraction.")
-                    targetFile.delete()
+            val headerFailure = validateParsedHeader(header)
+            val sizeValid = len == manifest.fileSizeBytes
+
+            if (headerFailure != null || !sizeValid) {
+                val corruptMsg = headerFailure
+                    ?: "Corrupt or truncated GGUF file detected ($len / ${manifest.fileSizeBytes} bytes)."
+                verifiedStamp = null
+                targetFile.delete()
+                if (initialProbe is ModelAssetProbe.Available) {
+                    Log.w(TAG, "$corruptMsg Deleted invalid copy before atomic re-provisioning from ${initialProbe.sourceLabel}.")
                 } else {
                     _builtInModelState.update {
                         it.copy(
                             status = ModelRuntimeStatus.ERROR,
-                            provisionedBytes = len,
+                            provisionedBytes = 0L,
+                            actualSha256 = null,
                             isChecksumVerified = false,
                             ggufVersion = header.version,
                             tensorCount = header.tensorCount,
@@ -220,22 +329,33 @@ class LocalModelManager(
                             lastError = corruptMsg
                         )
                     }
-                    return@withContext null
+                    return null
                 }
             } else {
-                val mustHash = verifyHash || _builtInModelState.value.actualSha256 == null
-                val hash = if (mustHash) calculateSha256(targetFile) else _builtInModelState.value.actualSha256
-                val verified = hash?.equals(ManagedModel.BUILTIN_EXPECTED_SHA256, ignoreCase = true) == true
+                val cached = verifiedStamp
+                val cacheValid = cached != null &&
+                    cached.byteLength == len &&
+                    cached.lastModifiedMs == targetFile.lastModified() &&
+                    cached.sha256.equals(manifest.sha256, ignoreCase = true)
+
+                val hash = if (verifyHash || !cacheValid) {
+                    calculateSha256(targetFile)
+                } else {
+                    cached!!.sha256
+                }
+                val verified = hash.equals(manifest.sha256, ignoreCase = true)
+
                 if (!verified) {
-                    val mismatchMsg = "Built-in GGUF SHA-256 checksum mismatch (expected ${ManagedModel.BUILTIN_EXPECTED_SHA256.take(12)}..., got ${hash?.take(12) ?: "none"}...)."
-                    if (assetExists()) {
-                        Log.w(TAG, "$mismatchMsg Removing invalid file to re-extract from assets.")
-                        targetFile.delete()
+                    val mismatchMsg = "Built-in GGUF SHA-256 checksum mismatch (expected ${manifest.sha256.take(12)}..., got ${hash.take(12)}...)."
+                    verifiedStamp = null
+                    targetFile.delete()
+                    if (initialProbe is ModelAssetProbe.Available) {
+                        Log.w(TAG, "$mismatchMsg Deleted tampered/mismatched file before re-provisioning from ${initialProbe.sourceLabel}.")
                     } else {
                         _builtInModelState.update {
                             it.copy(
                                 status = ModelRuntimeStatus.ERROR,
-                                provisionedBytes = len,
+                                provisionedBytes = 0L,
                                 actualSha256 = hash,
                                 isChecksumVerified = false,
                                 ggufVersion = header.version,
@@ -245,11 +365,18 @@ class LocalModelManager(
                                 lastError = mismatchMsg
                             )
                         }
-                        return@withContext null
+                        return null
                     }
                 } else {
+                    verifiedStamp = VerifiedFileStamp(
+                        byteLength = len,
+                        lastModifiedMs = targetFile.lastModified(),
+                        sha256 = hash
+                    )
                     _builtInModelState.update {
                         it.copy(
+                            deliveryMethod = (initialProbe as? ModelAssetProbe.Available)?.deliveryMethod ?: it.deliveryMethod,
+                            sourceDetail = (initialProbe as? ModelAssetProbe.Available)?.detail ?: it.sourceDetail,
                             status = if (runtime.isModelLoaded) ModelRuntimeStatus.LOADED_ACTIVE else ModelRuntimeStatus.READY_STANDBY,
                             provisionedBytes = len,
                             actualSha256 = hash,
@@ -261,36 +388,61 @@ class LocalModelManager(
                             lastError = null
                         )
                     }
-                    return@withContext targetFile
+                    return targetFile
                 }
             }
         }
 
-        if (!assetExists()) {
+        val availableProbe = initialProbe as? ModelAssetProbe.Available
+        if (availableProbe == null) {
+            val unavailableReason = when (initialProbe) {
+                is ModelAssetProbe.Pending -> initialProbe.detail
+                is ModelAssetProbe.Unavailable -> initialProbe.reason
+                is ModelAssetProbe.Available -> ""
+            }
             _builtInModelState.update {
                 it.copy(
+                    deliveryMethod = null,
+                    sourceDetail = unavailableReason,
                     status = ModelRuntimeStatus.UNAVAILABLE_DEGRADED,
                     provisionedBytes = 0L,
                     isChecksumVerified = null,
-                    lastError = "Built-in GGUF weights not present in assets (${ManagedModel.BUILTIN_ASSET_PATH}); Degraded Local Knowledge Mode active."
+                    lastError = "Built-in GGUF weights unavailable ($unavailableReason); Degraded Local Knowledge Mode active."
                 )
             }
-            return@withContext null
+            return null
         }
 
         val (storageOk, storageMsg) = checkStorageAvailability()
         if (!storageOk) {
             _builtInModelState.update {
-                it.copy(status = ModelRuntimeStatus.ERROR, lastError = storageMsg)
+                it.copy(
+                    deliveryMethod = availableProbe.deliveryMethod,
+                    sourceDetail = availableProbe.detail,
+                    status = ModelRuntimeStatus.ERROR,
+                    lastError = storageMsg
+                )
             }
-            return@withContext null
+            return null
         }
 
-        _builtInModelState.update { it.copy(status = ModelRuntimeStatus.PROVISIONING, lastError = null) }
-        val partFile = File(modelsDir, "${ManagedModel.BUILTIN_MODEL_ID}.gguf.part")
+        _builtInModelState.update {
+            it.copy(
+                deliveryMethod = availableProbe.deliveryMethod,
+                sourceDetail = availableProbe.detail,
+                status = ModelRuntimeStatus.PROVISIONING,
+                lastError = null
+            )
+        }
 
-        return@withContext try {
-            context.assets.open(ManagedModel.BUILTIN_ASSET_PATH).use { input ->
+        val partFile = getTempPartFile()
+        val backupFile = getBackupSwapFile()
+
+        return try {
+            if (partFile.exists()) partFile.delete()
+            if (backupFile.exists()) backupFile.delete()
+
+            assetSource.openAssetStream(manifest).use { input ->
                 FileOutputStream(partFile).use { output ->
                     val buffer = ByteArray(256 * 1024)
                     var read: Int
@@ -298,61 +450,167 @@ class LocalModelManager(
                         output.write(buffer, 0, read)
                     }
                     output.flush()
+                    output.fd.sync()
                 }
             }
 
-            if (targetFile.exists()) targetFile.delete()
-            if (!partFile.renameTo(targetFile)) {
-                throw IllegalStateException("Failed to finalize extracted built-in GGUF file.")
+            if (emergencyStopChecker()) {
+                partFile.delete()
+                _builtInModelState.update {
+                    it.copy(
+                        status = ModelRuntimeStatus.ERROR,
+                        provisionedBytes = 0L,
+                        isChecksumVerified = false,
+                        lastError = "Blocked by ATLAS Emergency Stop: discarded extracted model before promotion."
+                    )
+                }
+                return null
             }
 
-            val hash = calculateSha256(targetFile)
-            val verified = hash.equals(ManagedModel.BUILTIN_EXPECTED_SHA256, ignoreCase = true)
-            val header = inspectGgufHeader(targetFile)
-            val validFile = verified && header.isValid && targetFile.length() == ManagedModel.BUILTIN_MODEL_SIZE_BYTES
+            // Validate extracted .part payload strictly BEFORE atomic promotion to targetFile
+            val partLen = partFile.length()
+            val header = inspectGgufHeader(partFile)
+            val headerFailure = validateParsedHeader(header)
+            val hash = calculateSha256(partFile)
+            val hashMatches = hash.equals(manifest.sha256, ignoreCase = true)
+            val sizeMatches = partLen == manifest.fileSizeBytes
+            val validPart = sizeMatches && headerFailure == null && hashMatches
+
+            if (!validPart) {
+                partFile.delete()
+                verifiedStamp = null
+                val failureReason = when {
+                    !sizeMatches -> "Extracted GGUF size mismatch ($partLen != ${manifest.fileSizeBytes} bytes)"
+                    headerFailure != null -> headerFailure
+                    !hashMatches -> "Built-in GGUF SHA-256 verification failed"
+                    else -> "Extracted GGUF validation failed"
+                }
+                _builtInModelState.update {
+                    it.copy(
+                        status = ModelRuntimeStatus.ERROR,
+                        provisionedBytes = 0L,
+                        actualSha256 = hash,
+                        isChecksumVerified = false,
+                        ggufVersion = header.version,
+                        tensorCount = header.tensorCount,
+                        contextLength = header.contextLength,
+                        detectedArchitecture = header.architecture ?: it.architecture,
+                        lastError = failureReason
+                    )
+                }
+                Log.e(TAG, "Rejected unverified GGUF extraction ($failureReason); .part removed.")
+                return null
+            }
+
+            // Atomic replacement using temporary backup if an older target somehow existed
+            var movedOldToBackup = false
+            if (targetFile.exists()) {
+                if (targetFile.renameTo(backupFile)) {
+                    movedOldToBackup = true
+                } else if (!targetFile.delete()) {
+                    throw IllegalStateException("Unable to clear existing target file ${targetFile.name} for atomic replacement.")
+                }
+            }
+
+            if (!partFile.renameTo(targetFile)) {
+                if (movedOldToBackup && backupFile.exists()) {
+                    backupFile.renameTo(targetFile)
+                }
+                throw IllegalStateException("Failed atomic rename from ${partFile.name} to ${targetFile.name}.")
+            }
+            if (backupFile.exists()) backupFile.delete()
+
+            verifiedStamp = VerifiedFileStamp(
+                byteLength = targetFile.length(),
+                lastModifiedMs = targetFile.lastModified(),
+                sha256 = hash
+            )
 
             _builtInModelState.update {
                 it.copy(
-                    status = if (validFile) ModelRuntimeStatus.READY_STANDBY else ModelRuntimeStatus.ERROR,
+                    deliveryMethod = availableProbe.deliveryMethod,
+                    sourceDetail = availableProbe.detail,
+                    status = ModelRuntimeStatus.READY_STANDBY,
                     provisionedBytes = targetFile.length(),
                     actualSha256 = hash,
-                    isChecksumVerified = verified && header.isValid,
+                    isChecksumVerified = true,
                     ggufVersion = header.version,
                     tensorCount = header.tensorCount,
                     contextLength = header.contextLength,
                     detectedArchitecture = header.architecture ?: it.architecture,
-                    lastError = when {
-                        !verified -> "Built-in GGUF SHA-256 verification failed"
-                        !header.isValid -> "Extracted file has invalid GGUF header"
-                        targetFile.length() != ManagedModel.BUILTIN_MODEL_SIZE_BYTES -> "Extracted GGUF size mismatch"
-                        else -> null
-                    }
+                    lastError = null
                 )
             }
-            Log.i(TAG, "Provisioned built-in GGUF model offline. Size=${targetFile.length()}, SHA256=$hash, Verified=$validFile")
-            if (validFile) targetFile else null
+            Log.i(
+                TAG,
+                "Provisioned verified GGUF via ${availableProbe.deliveryMethod.name}. Size=${targetFile.length()}, SHA256=$hash"
+            )
+            targetFile
         } catch (e: Exception) {
             partFile.delete()
+            verifiedStamp = null
             val err = e.localizedMessage ?: "Failed to unpack built-in GGUF weights"
             Log.e(TAG, "Asset provisioning error: $err", e)
             _builtInModelState.update {
-                it.copy(status = ModelRuntimeStatus.ERROR, lastError = err)
+                it.copy(
+                    status = ModelRuntimeStatus.ERROR,
+                    provisionedBytes = if (targetFile.exists()) targetFile.length() else 0L,
+                    isChecksumVerified = false,
+                    lastError = err
+                )
             }
             null
+        } finally {
+            if (partFile.exists()) partFile.delete()
+            if (backupFile.exists()) backupFile.delete()
         }
     }
 
     suspend fun loadBuiltInModel(preferredContextSize: Int = LocalGgufRuntime.DEFAULT_CONTEXT_SIZE): ModelLoadResult =
         withContext(Dispatchers.IO) {
+            if (emergencyStopChecker()) {
+                if (runtime.isModelLoaded) {
+                    runtime.unloadModel()
+                }
+                val blockedMsg = "Blocked by ATLAS Emergency Stop: local GGUF load refused."
+                _builtInModelState.update {
+                    it.copy(status = ModelRuntimeStatus.ERROR, lastError = blockedMsg)
+                }
+                return@withContext ModelLoadResult(
+                    success = false,
+                    modelName = manifest.displayName,
+                    loadTimeMs = 0L,
+                    memoryUsedMb = 0L,
+                    errorMessage = blockedMsg
+                )
+            }
+
             val file = ensureModelProvisioned(verifyHash = true)
             if (file == null || !file.exists()) {
                 val msg = _builtInModelState.value.lastError ?: "Built-in model weights unavailable."
                 return@withContext ModelLoadResult(
                     success = false,
-                    modelName = ManagedModel.BUILTIN_MODEL_NAME,
+                    modelName = manifest.displayName,
                     loadTimeMs = 0L,
                     memoryUsedMb = 0L,
                     errorMessage = msg
+                )
+            }
+
+            if (emergencyStopChecker()) {
+                if (runtime.isModelLoaded) {
+                    runtime.unloadModel()
+                }
+                val blockedMsg = "Blocked by ATLAS Emergency Stop before runtime activation."
+                _builtInModelState.update {
+                    it.copy(status = ModelRuntimeStatus.ERROR, lastError = blockedMsg)
+                }
+                return@withContext ModelLoadResult(
+                    success = false,
+                    modelName = manifest.displayName,
+                    loadTimeMs = 0L,
+                    memoryUsedMb = 0L,
+                    errorMessage = blockedMsg
                 )
             }
 
@@ -363,7 +621,7 @@ class LocalModelManager(
                 }
                 return@withContext ModelLoadResult(
                     success = false,
-                    modelName = ManagedModel.BUILTIN_MODEL_NAME,
+                    modelName = manifest.displayName,
                     loadTimeMs = 0L,
                     memoryUsedMb = 0L,
                     errorMessage = compatMsg
@@ -406,6 +664,8 @@ class LocalModelManager(
     }
 
     fun refreshStateFromDisk() {
+        verifiedStamp = null
+        cleanupLeftoverTempFiles()
         _builtInModelState.value = inspectInitialState()
     }
 
@@ -434,6 +694,25 @@ class LocalModelManager(
         val architecture: String? = null,
         val contextLength: Long? = null
     )
+
+    private fun validateParsedHeader(header: GgufParsedHeader): String? {
+        if (!header.isValid) {
+            return "Invalid GGUF file header (missing GGUF magic or unreadable header)."
+        }
+        val ver = header.version
+        if (ver != manifest.ggufVersion) {
+            return "Unsupported GGUF version ($ver != expected v${manifest.ggufVersion})."
+        }
+        val tensors = header.tensorCount ?: 0L
+        if (tensors <= 0L) {
+            return "Invalid GGUF file: tensor count must be > 0 (found $tensors)."
+        }
+        val arch = header.architecture
+        if (arch != null && !arch.equals(manifest.architecture, ignoreCase = true)) {
+            return "Incompatible GGUF architecture '$arch' (expected '${manifest.architecture}')."
+        }
+        return null
+    }
 
     private fun inspectGgufHeader(file: File): GgufParsedHeader {
         if (!file.exists() || file.length() < 24) {

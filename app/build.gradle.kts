@@ -1,3 +1,5 @@
+import groovy.json.JsonSlurper
+
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.kotlin.compose)
@@ -16,10 +18,52 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    val atlasManifestFile = rootProject.file("config/atlas-model-manifest.json")
+    @Suppress("UNCHECKED_CAST")
+    val atlasManifest = JsonSlurper().parse(atlasManifestFile) as Map<String, Any?>
+    fun manifestStr(key: String): String =
+      "\"" + atlasManifest[key].toString().replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+    fun manifestLong(key: String): String = (atlasManifest[key] as Number).toLong().toString() + "L"
+    fun manifestInt(key: String): String = (atlasManifest[key] as Number).toInt().toString()
+
+    buildConfigField("String", "ATLAS_MODEL_ID", manifestStr("modelId"))
+    buildConfigField("String", "ATLAS_MODEL_VERSION", manifestStr("modelVersion"))
+    buildConfigField("String", "ATLAS_MODEL_NAME", manifestStr("name"))
+    buildConfigField("String", "ATLAS_MODEL_DISPLAY_NAME", manifestStr("displayName"))
+    buildConfigField("String", "ATLAS_MODEL_FAMILY", manifestStr("family"))
+    buildConfigField("String", "ATLAS_MODEL_PARAMETER_COUNT", manifestStr("parameterCount"))
+    buildConfigField("String", "ATLAS_MODEL_FILENAME", manifestStr("filename"))
+    buildConfigField("String", "ATLAS_MODEL_ORIGINAL_FILENAME", manifestStr("originalFilename"))
+    buildConfigField("String", "ATLAS_MODEL_ASSET_PATH", manifestStr("assetPath"))
+    buildConfigField("String", "ATLAS_MODEL_REPO", manifestStr("sourceRepository"))
+    buildConfigField("String", "ATLAS_MODEL_UPSTREAM_REPO", manifestStr("upstreamBaseRepository"))
+    buildConfigField("String", "ATLAS_MODEL_COMMIT", manifestStr("immutableCommit"))
+    buildConfigField("String", "ATLAS_MODEL_PINNED_URL", manifestStr("pinnedUrl"))
+    buildConfigField("long", "ATLAS_MODEL_SIZE_BYTES", manifestLong("fileSizeBytes"))
+    buildConfigField("String", "ATLAS_MODEL_SHA256", manifestStr("sha256"))
+    buildConfigField("int", "ATLAS_MODEL_GGUF_VERSION", manifestInt("ggufVersion"))
+    buildConfigField("String", "ATLAS_MODEL_ARCHITECTURE", manifestStr("architecture"))
+    buildConfigField("String", "ATLAS_MODEL_QUANTIZATION", manifestStr("quantization"))
+    buildConfigField("long", "ATLAS_MODEL_CONTEXT_LENGTH", manifestLong("contextLength"))
+    buildConfigField("String", "ATLAS_MODEL_CHAT_TEMPLATE", manifestStr("chatTemplate"))
+    buildConfigField("String", "ATLAS_MODEL_LICENSE", manifestStr("license"))
+    buildConfigField("long", "ATLAS_MODEL_MIN_RAM_MB", manifestLong("minRamMb"))
+    buildConfigField("long", "ATLAS_MODEL_STORAGE_MARGIN_BYTES", manifestLong("storageMarginBytes"))
+    buildConfigField("String", "ATLAS_PAD_PACK_NAME", manifestStr("playAssetPackName"))
+    buildConfigField("String", "ATLAS_PAD_DELIVERY_TYPE", manifestStr("playAssetPackDeliveryType"))
   }
 
   androidResources {
     noCompress += "gguf"
+  }
+
+  val enablePlayAssetDelivery = providers.gradleProperty("enablePlayAssetDelivery")
+    .map { it.equals("true", ignoreCase = true) }
+    .orElse(false)
+    .get()
+  if (enablePlayAssetDelivery) {
+    assetPacks += ":smollm2_model"
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -101,6 +145,8 @@ dependencies {
   implementation(libs.androidx.room.ktx)
   implementation(libs.androidx.room.runtime)
   implementation("net.ladenthin:llama-android:5.1.0")
+  implementation(libs.play.asset.delivery)
+  implementation(libs.play.asset.delivery.ktx)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.logging.interceptor)

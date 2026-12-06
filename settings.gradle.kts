@@ -25,3 +25,13 @@ dependencyResolutionManagement {
 rootProject.name = "ATLAS"
 
 include(":app")
+
+val enablePlayAssetDelivery = providers.gradleProperty("enablePlayAssetDelivery")
+  .map { it.equals("true", ignoreCase = true) }
+  .orElse(false)
+  .get()
+
+if (enablePlayAssetDelivery) {
+  include(":smollm2_model")
+}
+

@@ -1,0 +1,1146 @@
+name: ATLAS Automated APK Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      apk_variant:
+        description: "APK build variant (auto selects release when signing secrets are set, otherwise debug)"
+        required: true
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - release
+          - debug
+
+concurrency:
+  group: atlas-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  atlas-release:
+    name: Validate, Verify Model, Build & Release Standalone APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 1
+
+      - name: Step 1 - Validate repository, branch, signing configuration & release tag uniqueness
+        id: repo_check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_NAME_VAL: ${{ github.ref }}
+          INPUT_APK_VARIANT: ${{ inputs.apk_variant }}
+          HAS_RELEASE_KEYSTORE: ${{ secrets.ATLAS_RELEASE_KEYSTORE_BASE64 != '' }}
+          HAS_STORE_PASSWORD: ${{ secrets.ATLAS_STORE_PASSWORD != '' }}
+          HAS_KEY_PASSWORD: ${{ secrets.ATLAS_KEY_PASSWORD != '' }}
+        run: |
+          set -euo pipefail
+
+          if [ "$GITHUB_REF_NAME_VAL" != "main" ] && [ "$GITHUB_REF_NAME_VAL" != "refs/heads/main" ]; then
+            echo "::error::Releases are restricted strictly to refs/heads/main (got $GITHUB_REF_NAME_VAL)."
+            exit 1
+          fi
+
+          # Ensure no .gguf binary or partial download is committed in the repository
+          tracked_gguf="$(git ls-files '*.gguf' '*.gguf.part' '*.gguf.bak')"
+          if [ -n "$tracked_gguf" ]; then
+            echo "::error::Tracked GGUF binary artifacts found in Git: $tracked_gguf"
+            exit 1
+          fi
+
+          existing_assets_gguf="$(find app/src/main/assets smollm2_model -name '*.gguf' 2>/dev/null || true)"
+          if [ -n "$existing_assets_gguf" ]; then
+            echo "::error::Unexpected pre-existing GGUF binary inside assets directory: $existing_assets_gguf"
+            exit 1
+          fi
+
+          # Extract Android version metadata from app/build.gradle.kts
+          python3 - << 'PYEOF'
+          import os
+          import re
+          import sys
+
+          gradle_path = "app/build.gradle.kts"
+          if not os.path.isfile(gradle_path):
+              print("::error::Missing app/build.gradle.kts", file=sys.stderr)
+              sys.exit(1)
+
+          with open(gradle_path, "r", encoding="utf-8") as f:
+              content = f.read()
+
+          def extract_str(pattern, label):
+              m = re.search(pattern, content)
+              if not m:
+                  print(f"::error::Unable to parse {label} from {gradle_path}", file=sys.stderr)
+                  sys.exit(1)
+              return m.group(1).strip()
+
+          app_id = extract_str(r'applicationId\s*=\s*"([^"]+)"', "applicationId")
+          version_code_str = extract_str(r'\bversionCode\s*=\s*(\d+)', "versionCode")
+          version_name = extract_str(r'\bversionName\s*=\s*"([^"]+)"', "versionName")
+          min_sdk = extract_str(r'\bminSdk\s*=\s*(\d+)', "minSdk")
+          target_sdk = extract_str(r'\btargetSdk\s*=\s*(\d+)', "targetSdk")
+
+          if "noCompress += \"gguf\"" not in content:
+              print("::error::app/build.gradle.kts must keep noCompress += \"gguf\"", file=sys.stderr)
+              sys.exit(1)
+
+          if "config/atlas-model-manifest.json" not in content:
+              print("::error::app/build.gradle.kts must read config/atlas-model-manifest.json", file=sys.stderr)
+              sys.exit(1)
+
+          sanitized_ver = re.sub(r"[^A-Za-z0-9._-]", "", version_name)
+          if not sanitized_ver:
+              print(f"::error::Invalid versionName: {version_name!r}", file=sys.stderr)
+              sys.exit(1)
+
+          release_tag = f"v{sanitized_ver}-vc{version_code_str}"
+          if not re.fullmatch(r"v[A-Za-z0-9._-]+", release_tag):
+              print(f"::error::Invalid computed release tag: {release_tag!r}", file=sys.stderr)
+              sys.exit(1)
+
+          requested_variant = (os.environ.get("INPUT_APK_VARIANT") or "auto").strip().lower()
+          if requested_variant not in {"auto", "release", "debug"}:
+              print(f"::error::Invalid apk_variant input: {requested_variant!r}", file=sys.stderr)
+              sys.exit(1)
+
+          has_release_secrets = (
+              os.environ.get("HAS_RELEASE_KEYSTORE") == "true"
+              and os.environ.get("HAS_STORE_PASSWORD") == "true"
+              and os.environ.get("HAS_KEY_PASSWORD") == "true"
+          )
+
+          if requested_variant == "release":
+              if not has_release_secrets:
+                  print(
+                      "::error::Release APK requested, but ATLAS_RELEASE_KEYSTORE_BASE64, "
+                      "ATLAS_STORE_PASSWORD, and ATLAS_KEY_PASSWORD secrets are not all configured.",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              build_variant = "release"
+          elif requested_variant == "debug":
+              build_variant = "debug"
+          else:
+              build_variant = "release" if has_release_secrets else "debug"
+
+          if build_variant == "debug" and not os.path.isfile("debug.keystore.base64"):
+              print("::error::Missing debug.keystore.base64 for debug APK signing", file=sys.stderr)
+              sys.exit(1)
+
+          gradle_task = ":app:assembleRelease" if build_variant == "release" else ":app:assembleDebug"
+          signing_mode = "release_upload_keystore" if build_variant == "release" else "debug_keystore_repo"
+          is_prerelease = "false" if build_variant == "release" else "true"
+          apk_filename = f"ATLAS-{release_tag}-{build_variant}.apk"
+          sha_filename = f"{apk_filename}.sha256"
+
+          output_path = os.environ["GITHUB_OUTPUT"]
+          with open(output_path, "a", encoding="utf-8") as out:
+              out.write(f"application_id={app_id}\n")
+              out.write(f"version_code={version_code_str}\n")
+              out.write(f"version_name={version_name}\n")
+              out.write(f"min_sdk={min_sdk}\n")
+              out.write(f"target_sdk={target_sdk}\n")
+              out.write(f"release_tag={release_tag}\n")
+              out.write(f"build_variant={build_variant}\n")
+              out.write(f"gradle_task={gradle_task}\n")
+              out.write(f"signing_mode={signing_mode}\n")
+              out.write(f"is_prerelease={is_prerelease}\n")
+              out.write(f"apk_filename={apk_filename}\n")
+              out.write(f"sha_filename={sha_filename}\n")
+          PYEOF
+
+          echo "Repository check completed cleanly."
+
+      - name: Step 1b - Verify release tag and GitHub Release do not already exist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.repo_check.outputs.release_tag }}
+          BUILD_VARIANT: ${{ steps.repo_check.outputs.build_variant }}
+        run: |
+          set -euo pipefail
+          echo "Resolved release tag: ${RELEASE_TAG} (variant: ${BUILD_VARIANT})"
+
+          existing_tag="$(git ls-remote --tags origin "refs/tags/${RELEASE_TAG}")"
+          if [ -n "$existing_tag" ]; then
+            echo "::error::Immutable release tag '${RELEASE_TAG}' already exists on origin. Increment versionCode/versionName in app/build.gradle.kts before releasing."
+            exit 1
+          fi
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "::error::GitHub Release '${RELEASE_TAG}' already exists. Refusing to overwrite an existing release."
+            exit 1
+          fi
+          echo "Confirmed release tag '${RELEASE_TAG}' is unused and available."
+
+      - name: Step 2 - Validate authoritative canonical model manifest
+        id: manifest_check
+        run: |
+          set -euo pipefail
+          python3 - << 'PYEOF'
+          import json
+          import os
+          import sys
+
+          manifest_path = "config/atlas-model-manifest.json"
+          if not os.path.isfile(manifest_path):
+              print(f"::error::Missing authoritative model manifest: {manifest_path}", file=sys.stderr)
+              sys.exit(1)
+
+          with open(manifest_path, "r", encoding="utf-8") as f:
+              manifest = json.load(f)
+
+          expected = {
+              "manifestVersion": 1,
+              "modelId": "smollm2_360m",
+              "modelVersion": "1.0.0",
+              "name": "SmolLM2 360M Instruct",
+              "filename": "smollm2_360m.gguf",
+              "originalFilename": "SmolLM2-360M-Instruct-Q4_K_M.gguf",
+              "assetPath": "models/smollm2_360m.gguf",
+              "sourceRepository": "bartowski/SmolLM2-360M-Instruct-GGUF",
+              "upstreamBaseRepository": "HuggingFaceTB/SmolLM2-360M-Instruct",
+              "immutableCommit": "7be6f65f1db715fe5dc5a4634c0d459b4eed42ec",
+              "pinnedUrl": "https://huggingface.co/bartowski/SmolLM2-360M-Instruct-GGUF/resolve/7be6f65f1db715fe5dc5a4634c0d459b4eed42ec/SmolLM2-360M-Instruct-Q4_K_M.gguf",
+              "fileSizeBytes": 270590880,
+              "sha256": "2fa3f013dcdd7b99f9b237717fa0b12d75bbb89984cc1274be1471a465bac9c2",
+              "ggufVersion": 3,
+              "architecture": "llama",
+              "quantization": "Q4_K_M",
+              "contextLength": 8192,
+              "chatTemplate": "ChatML compatible",
+              "license": "Apache-2.0",
+              "playAssetPackName": "smollm2_model",
+              "playAssetPackDeliveryType": "install-time",
+          }
+
+          mismatches = []
+          for key, exp_val in expected.items():
+              actual_val = manifest.get(key)
+              if actual_val != exp_val:
+                  mismatches.append(f"{key}: expected {exp_val!r}, got {actual_val!r}")
+
+          delivery_methods = manifest.get("supportedDeliveryMethods") or []
+          if "APK_ASSET" not in delivery_methods or "PLAY_ASSET_DELIVERY" not in delivery_methods:
+              mismatches.append(
+                  f"supportedDeliveryMethods missing required hybrid entries: {delivery_methods!r}"
+              )
+
+          if mismatches:
+              print("::error::Canonical model manifest validation failed:\n" + "\n".join(mismatches), file=sys.stderr)
+              sys.exit(1)
+
+          if not os.path.isfile("app/src/main/java/com/example/ai/runtime/AtlasModelManifest.kt"):
+              print("::error::Missing AtlasModelManifest.kt runtime manifest loader", file=sys.stderr)
+              sys.exit(1)
+
+          out_path = os.environ["GITHUB_OUTPUT"]
+          with open(out_path, "a", encoding="utf-8") as out:
+              out.write(f"model_id={manifest['modelId']}\n")
+              out.write(f"model_version={manifest['modelVersion']}\n")
+              out.write(f"model_name={manifest['name']}\n")
+              out.write(f"filename={manifest['filename']}\n")
+              out.write(f"original_filename={manifest['originalFilename']}\n")
+              out.write(f"asset_path={manifest['assetPath']}\n")
+              out.write(f"source_repo={manifest['sourceRepository']}\n")
+              out.write(f"upstream_repo={manifest['upstreamBaseRepository']}\n")
+              out.write(f"immutable_commit={manifest['immutableCommit']}\n")
+              out.write(f"pinned_url={manifest['pinnedUrl']}\n")
+              out.write(f"expected_size={manifest['fileSizeBytes']}\n")
+              out.write(f"expected_sha256={manifest['sha256']}\n")
+              out.write(f"gguf_version={manifest['ggufVersion']}\n")
+              out.write(f"architecture={manifest['architecture']}\n")
+              out.write(f"quantization={manifest['quantization']}\n")
+              out.write(f"context_length={manifest['contextLength']}\n")
+              out.write(f"chat_template={manifest['chatTemplate']}\n")
+              out.write(f"license={manifest['license']}\n")
+
+          print("Authoritative canonical manifest verified successfully.")
+          PYEOF
+
+      - name: Step 3 & 4 - Retrieve pinned GGUF artifact & verify SHA-256, size, and GGUF v3 structure
+        id: model_verify
+        env:
+          TMP_WORK_DIR: ${{ runner.temp }}/atlas-release
+          PINNED_URL: ${{ steps.manifest_check.outputs.pinned_url }}
+          MODEL_FILENAME: ${{ steps.manifest_check.outputs.filename }}
+          EXPECTED_SIZE: ${{ steps.manifest_check.outputs.expected_size }}
+          EXPECTED_SHA256: ${{ steps.manifest_check.outputs.expected_sha256 }}
+          EXPECTED_GGUF_VERSION: ${{ steps.manifest_check.outputs.gguf_version }}
+          EXPECTED_ARCH: ${{ steps.manifest_check.outputs.architecture }}
+          EXPECTED_CTX: ${{ steps.manifest_check.outputs.context_length }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$TMP_WORK_DIR"
+          python3 - << 'PYEOF'
+          import bisect
+          import hashlib
+          import http.client
+          import os
+          import shutil
+          import socket
+          import struct
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          tmp_dir = os.environ["TMP_WORK_DIR"]
+          pinned_url = os.environ["PINNED_URL"]
+          model_filename = os.environ["MODEL_FILENAME"]
+          expected_size = int(os.environ["EXPECTED_SIZE"])
+          expected_sha256 = os.environ["EXPECTED_SHA256"].strip().lower()
+          expected_gguf_ver = int(os.environ["EXPECTED_GGUF_VERSION"])
+          expected_arch = os.environ["EXPECTED_ARCH"].strip().lower()
+          expected_ctx = int(os.environ["EXPECTED_CTX"])
+
+          MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
+          CHUNK_BYTES = 1024 * 1024
+          DOWNLOAD_TIMEOUT_SEC = 240
+          TRANSIENT_HTTP_CODES = {408, 425, 429, 500, 502, 503, 504}
+          MAX_RETRIES = 3
+
+          MAX_KV_COUNT = 10_000
+          MAX_TENSOR_COUNT = 100_000
+          MAX_KEY_LEN = 4_096
+          MAX_STRING_LEN = 4 * 1024 * 1024
+          MAX_ARRAY_ELEMENTS = 512_000
+          MAX_ARRAY_DEPTH = 4
+          MAX_ALIGNMENT = 1_048_576
+          MAX_HEADER_TENSOR_DIMS = 8
+          MAX_VALIDATED_TENSOR_DIMS = 4
+          MAX_TENSOR_DIM_SIZE = 1_000_000_000
+          MAX_TENSOR_ELEMENTS = 2_000_000_000
+
+          GGUF_MAGIC = b"GGUF"
+          GGUF_SCALARS = {
+              0: ("B", 1),
+              1: ("b", 1),
+              2: ("H", 2),
+              3: ("h", 2),
+              4: ("I", 4),
+              5: ("i", 4),
+              6: ("f", 4),
+              7: ("B", 1),
+              10: ("Q", 8),
+              11: ("q", 8),
+              12: ("d", 8),
+          }
+          GGUF_TYPE_STRING = 8
+          GGUF_TYPE_ARRAY = 9
+
+          GGML_TYPE_SPECS = {
+              0: ("F32", 1, 4),
+              1: ("F16", 1, 2),
+              2: ("Q4_0", 32, 18),
+              3: ("Q4_1", 32, 20),
+              6: ("Q5_0", 32, 22),
+              7: ("Q5_1", 32, 24),
+              8: ("Q8_0", 32, 34),
+              9: ("Q8_1", 32, 36),
+              10: ("Q2_K", 256, 84),
+              11: ("Q3_K", 256, 110),
+              12: ("Q4_K", 256, 144),
+              13: ("Q5_K", 256, 176),
+              14: ("Q6_K", 256, 210),
+              15: ("Q8_K", 256, 292),
+              16: ("IQ2_XXS", 256, 66),
+              17: ("IQ2_XS", 256, 74),
+              18: ("IQ3_XXS", 256, 98),
+              19: ("IQ1_S", 256, 50),
+              20: ("IQ4_NL", 32, 18),
+              21: ("IQ3_S", 256, 110),
+              22: ("IQ2_S", 256, 82),
+              23: ("IQ4_XS", 256, 136),
+              24: ("I8", 1, 1),
+              25: ("I16", 1, 2),
+              26: ("I32", 1, 4),
+              27: ("I64", 1, 8),
+              28: ("F64", 1, 8),
+              29: ("IQ1_M", 256, 56),
+              30: ("BF16", 1, 2),
+          }
+
+          class VerificationError(Exception):
+              pass
+
+          class TransientError(Exception):
+              pass
+
+          class HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  parsed = urllib.parse.urlparse(newurl)
+                  if parsed.scheme.lower() != "https":
+                      raise VerificationError(f"Rejected non-HTTPS redirect scheme: {parsed.scheme!r}")
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+          opener = urllib.request.build_opener(HttpsOnlyRedirectHandler())
+
+          parsed_url = urllib.parse.urlparse(pinned_url)
+          if parsed_url.scheme.lower() != "https" or parsed_url.netloc.lower() != "huggingface.co":
+              raise VerificationError(f"Unexpected pinned model host or scheme: {pinned_url}")
+
+          disk = shutil.disk_usage(tmp_dir)
+          required_free = expected_size * 3 + 256 * 1024 * 1024
+          if disk.free < required_free:
+              raise VerificationError(
+                  f"Insufficient runner disk space: free={disk.free} bytes, required={required_free} bytes"
+              )
+
+          stage_file = os.path.join(tmp_dir, model_filename)
+          part_file = stage_file + ".part"
+
+          def stream_download():
+              if os.path.exists(part_file):
+                  os.remove(part_file)
+              req = urllib.request.Request(
+                  pinned_url,
+                  headers={"User-Agent": "ATLAS-Release-Builder/1.0"},
+              )
+              hasher = hashlib.sha256()
+              total = 0
+              try:
+                  with opener.open(req, timeout=DOWNLOAD_TIMEOUT_SEC) as resp:
+                      status = getattr(resp, "status", 200)
+                      if status in TRANSIENT_HTTP_CODES:
+                          raise TransientError(f"Transient HTTP {status}")
+                      if status != 200:
+                          raise VerificationError(f"Download failed with HTTP {status}")
+                      cl = resp.headers.get("Content-Length")
+                      if cl is not None:
+                          cl_int = int(cl)
+                          if cl_int > MAX_DOWNLOAD_BYTES:
+                              raise VerificationError(f"Content-Length {cl_int} exceeds cap {MAX_DOWNLOAD_BYTES}")
+                          if cl_int != expected_size:
+                              raise VerificationError(
+                                  f"Content-Length {cl_int} disagrees with expected {expected_size}"
+                              )
+                      with open(part_file, "wb") as out_f:
+                          while True:
+                              buf = resp.read(CHUNK_BYTES)
+                              if not buf:
+                                  break
+                              total += len(buf)
+                              if total > MAX_DOWNLOAD_BYTES:
+                                  raise VerificationError(f"Stream exceeded cap {MAX_DOWNLOAD_BYTES}")
+                              hasher.update(buf)
+                              out_f.write(buf)
+              except urllib.error.HTTPError as e:
+                  if e.code in TRANSIENT_HTTP_CODES:
+                      raise TransientError(f"Transient HTTP {e.code}: {e.reason}") from e
+                  raise VerificationError(f"HTTP {e.code}: {e.reason}") from e
+              except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError, http.client.HTTPException) as e:
+                  raise TransientError(f"Transient network error: {e}") from e
+
+              disk_size = os.path.getsize(part_file)
+              if disk_size != total:
+                  raise VerificationError(f"Disk byte mismatch: streamed={total}, disk={disk_size}")
+              if disk_size != expected_size:
+                  raise VerificationError(f"Downloaded size {disk_size} != expected {expected_size}")
+              actual_sha = hasher.hexdigest().lower()
+              if actual_sha != expected_sha256:
+                  raise VerificationError(f"SHA-256 mismatch: got {actual_sha}, expected {expected_sha256}")
+              os.replace(part_file, stage_file)
+              return disk_size, actual_sha
+
+          downloaded_size = None
+          downloaded_sha = None
+          last_err = None
+          for attempt in range(1, MAX_RETRIES + 1):
+              try:
+                  downloaded_size, downloaded_sha = stream_download()
+                  break
+              except TransientError as e:
+                  last_err = e
+                  print(f"Attempt {attempt}/{MAX_RETRIES} transient error: {e}")
+                  if attempt < MAX_RETRIES:
+                      time.sleep(attempt * 3)
+              except VerificationError:
+                  if os.path.exists(part_file):
+                      os.remove(part_file)
+                  raise
+
+          if downloaded_size is None:
+              raise VerificationError(f"Download failed after {MAX_RETRIES} retries: {last_err}")
+
+          # Structural GGUF v3 validation
+          def read_exact(f, n, fsize, ctx):
+              pos = f.tell()
+              if pos + n > fsize:
+                  raise VerificationError(f"Truncated GGUF at {ctx}: pos={pos}, need={n}, size={fsize}")
+              data = f.read(n)
+              if len(data) != n:
+                  raise VerificationError(f"Short read at {ctx}: got {len(data)}, expected {n}")
+              return data
+
+          def read_str(f, fsize, max_len, capture, ctx):
+              (slen,) = struct.unpack("<Q", read_exact(f, 8, fsize, f"{ctx}.len"))
+              if slen > max_len:
+                  raise VerificationError(f"GGUF string length {slen} exceeds {max_len} in {ctx}")
+              if f.tell() + slen > fsize:
+                  raise VerificationError(f"Truncated GGUF string in {ctx}")
+              if not capture:
+                  f.seek(slen, os.SEEK_CUR)
+                  return None
+              return read_exact(f, slen, fsize, f"{ctx}.data").decode("utf-8", errors="strict")
+
+          def skip_or_read_val(f, vtype, fsize, capture, depth, key):
+              if vtype in GGUF_SCALARS:
+                  fmt, sz = GGUF_SCALARS[vtype]
+                  val = struct.unpack(f"<{fmt}", read_exact(f, sz, fsize, key))[0]
+                  if vtype == 7:
+                      if val not in (0, 1):
+                          raise VerificationError(f"Invalid GGUF bool for {key}: {val}")
+                      val = bool(val)
+                  return val if capture else None
+              if vtype == GGUF_TYPE_STRING:
+                  return read_str(f, fsize, MAX_STRING_LEN, capture, key)
+              if vtype == GGUF_TYPE_ARRAY:
+                  if depth >= MAX_ARRAY_DEPTH:
+                      raise VerificationError(f"Exceeded GGUF array nesting depth at {key}")
+                  elem_type, count = struct.unpack("<IQ", read_exact(f, 12, fsize, f"{key}.arr"))
+                  if count > MAX_ARRAY_ELEMENTS:
+                      raise VerificationError(f"GGUF array count {count} exceeds bound at {key}")
+                  if elem_type in GGUF_SCALARS:
+                      _, esz = GGUF_SCALARS[elem_type]
+                      total_b = count * esz
+                      if f.tell() + total_b > fsize:
+                          raise VerificationError(f"Truncated GGUF scalar array at {key}")
+                      f.seek(total_b, os.SEEK_CUR)
+                      return None
+                  if elem_type == GGUF_TYPE_STRING:
+                      for idx in range(count):
+                          read_str(f, fsize, MAX_STRING_LEN, False, f"{key}[{idx}]")
+                      return None
+                  if elem_type == GGUF_TYPE_ARRAY:
+                      if count > 10_000:
+                          raise VerificationError(f"Nested array too large at {key}")
+                      for idx in range(count):
+                          skip_or_read_val(f, elem_type, fsize, False, depth + 1, f"{key}[{idx}]")
+                      return None
+                  raise VerificationError(f"Unsupported GGUF array element type {elem_type} at {key}")
+              raise VerificationError(f"Unknown GGUF value type {vtype} at {key}")
+
+          captured_keys = {
+              "general.alignment",
+              "general.architecture",
+              "general.file_type",
+              "llama.context_length",
+              "tokenizer.chat_template",
+          }
+
+          fsize = os.path.getsize(stage_file)
+          with open(stage_file, "rb") as f:
+              magic = read_exact(f, 4, fsize, "magic")
+              if magic != GGUF_MAGIC:
+                  raise VerificationError(f"Invalid GGUF magic: {magic!r}")
+              (version,) = struct.unpack("<I", read_exact(f, 4, fsize, "version"))
+              if version != expected_gguf_ver:
+                  raise VerificationError(f"GGUF version {version} != expected {expected_gguf_ver}")
+              tensor_count, kv_count = struct.unpack("<QQ", read_exact(f, 16, fsize, "counts"))
+              if tensor_count == 0 or tensor_count > MAX_TENSOR_COUNT:
+                  raise VerificationError(f"Invalid GGUF tensor_count={tensor_count}")
+              if kv_count > MAX_KV_COUNT:
+                  raise VerificationError(f"Invalid GGUF kv_count={kv_count}")
+
+              kv = {}
+              for idx in range(kv_count):
+                  key = read_str(f, fsize, MAX_KEY_LEN, True, f"kv_key[{idx}]")
+                  (vtype,) = struct.unpack("<I", read_exact(f, 4, fsize, f"kv_type[{key}]"))
+                  cap = key in captured_keys
+                  val = skip_or_read_val(f, vtype, fsize, cap, 0, key)
+                  if cap:
+                      kv[key] = val
+
+              alignment = int(kv.get("general.alignment") or 32)
+              if alignment <= 0 or (alignment & (alignment - 1)) != 0 or alignment > MAX_ALIGNMENT:
+                  raise VerificationError(f"Invalid general.alignment={alignment}")
+
+              seen_names = set()
+              tensor_records = []
+              for t_idx in range(tensor_count):
+                  t_name = read_str(f, fsize, MAX_KEY_LEN, True, f"tensor[{t_idx}].name")
+                  if t_name in seen_names:
+                      raise VerificationError(f"Duplicate tensor name: {t_name}")
+                  seen_names.add(t_name)
+                  (n_dims,) = struct.unpack("<I", read_exact(f, 4, fsize, f"tensor[{t_idx}].ndims"))
+                  if n_dims > MAX_HEADER_TENSOR_DIMS:
+                      raise VerificationError(f"Invalid tensor n_dims={n_dims}")
+                  dims = list(struct.unpack(f"<{n_dims}Q", read_exact(f, 8 * n_dims, fsize, f"tensor[{t_idx}].dims"))) if n_dims else []
+                  ggml_type, offset = struct.unpack("<IQ", read_exact(f, 12, fsize, f"tensor[{t_idx}].offset"))
+                  tensor_records.append((t_idx, t_name, n_dims, dims, ggml_type, offset))
+
+              data_start = ((f.tell() + alignment - 1) // alignment) * alignment
+              if data_start >= fsize:
+                  raise VerificationError(f"Truncated GGUF tensor payload section: data_start={data_start} >= {fsize}")
+
+              ranges = []
+              for t_idx, t_name, n_dims, dims, ggml_type, offset in tensor_records:
+                  if offset % alignment != 0:
+                      raise VerificationError(f"Unaligned tensor offset at tensor[{t_idx}]")
+                  t_start = data_start + offset
+                  if t_start >= fsize:
+                      raise VerificationError(f"Tensor[{t_idx}] starts past EOF")
+                  if n_dims < 1 or n_dims > MAX_VALIDATED_TENSOR_DIMS:
+                      raise VerificationError(f"Unsupported tensor dims at tensor[{t_idx}]: {n_dims}")
+                  if any(d <= 0 or d > MAX_TENSOR_DIM_SIZE for d in dims):
+                      raise VerificationError(f"Invalid tensor dimension bounds at tensor[{t_idx}]: {dims}")
+                  total_elems = 1
+                  for d in dims:
+                      total_elems *= d
+                      if total_elems > MAX_TENSOR_ELEMENTS:
+                          raise VerificationError(f"Tensor[{t_idx}] exceeds max elements")
+                  spec = GGML_TYPE_SPECS.get(ggml_type)
+                  if spec is None:
+                      raise VerificationError(f"Unsupported ggml_type={ggml_type} at tensor[{t_idx}]")
+                  t_name_type, blck_size, type_size = spec
+                  if dims[0] % blck_size != 0:
+                      raise VerificationError(f"Tensor[{t_idx}] ({t_name_type}) dim[0] {dims[0]} not divisible by {blck_size}")
+                  other_elems = 1
+                  for d in dims[1:]:
+                      other_elems *= d
+                  t_nbytes = (dims[0] // blck_size) * type_size * other_elems
+                  t_end = t_start + t_nbytes
+                  if t_end > fsize:
+                      raise VerificationError(f"Truncated tensor[{t_idx}] payload [{t_start}, {t_end}) > {fsize}")
+                  ranges.append((t_start, t_end, t_idx, t_name))
+
+              ranges.sort(key=lambda r: (r[0], r[1], r[2]))
+              for i in range(1, len(ranges)):
+                  ps, pe, pidx, pname = ranges[i - 1]
+                  cs, ce, cidx, cname = ranges[i]
+                  if cs < pe:
+                      raise VerificationError(f"Overlapping tensors tensor[{pidx}] and tensor[{cidx}]")
+
+          actual_arch = str(kv.get("general.architecture") or "").strip().lower()
+          if actual_arch != expected_arch:
+              raise VerificationError(f"GGUF architecture {actual_arch!r} != expected {expected_arch!r}")
+
+          file_type = kv.get("general.file_type")
+          if file_type != 15:
+              raise VerificationError(f"GGUF general.file_type={file_type!r} != 15 (Q4_K_M)")
+
+          ctx_len = kv.get("llama.context_length")
+          if ctx_len != expected_ctx:
+              raise VerificationError(f"GGUF llama.context_length={ctx_len!r} != {expected_ctx}")
+
+          chat_tpl = str(kv.get("tokenizer.chat_template") or "")
+          if "<|im_start|>" not in chat_tpl or "<|im_end|>" not in chat_tpl:
+              raise VerificationError("GGUF tokenizer.chat_template missing ChatML tokens (<|im_start|> / <|im_end|>)")
+
+          out_path = os.environ["GITHUB_OUTPUT"]
+          with open(out_path, "a", encoding="utf-8") as out:
+              out.write(f"staged_model_path={stage_file}\n")
+              out.write(f"verified_size={downloaded_size}\n")
+              out.write(f"verified_sha256={downloaded_sha}\n")
+              out.write(f"tensor_count={tensor_count}\n")
+              out.write(f"gguf_version={version}\n")
+
+          print(
+              f"Verified pinned GGUF: size={downloaded_size}, sha256={downloaded_sha}, "
+              f"GGUFv{version}, arch={actual_arch}, file_type=15 (Q4_K_M), tensors={tensor_count}"
+          )
+          PYEOF
+
+      - name: Step 5 - Set up Java 21 & Android build environment
+        uses: actions/setup-java@99b8673ff6ca8ef8451430610931af7a3df0d3fa # v4.2.2
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Step 5b - Validate Gradle wrapper, Android SDK build-tools & prepare signing keystore
+        id: build_env
+        env:
+          BUILD_VARIANT: ${{ steps.repo_check.outputs.build_variant }}
+          TMP_WORK_DIR: ${{ runner.temp }}/atlas-release
+          ATLAS_RELEASE_KEYSTORE_BASE64: ${{ secrets.ATLAS_RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
+            echo "::error::ANDROID_SDK_ROOT / ANDROID_HOME is not available on runner."
+            exit 1
+          fi
+
+          BUILD_TOOLS_DIR="$(find "$SDK_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          if [ -z "$BUILD_TOOLS_DIR" ] || [ ! -x "$BUILD_TOOLS_DIR/aapt2" ] || [ ! -x "$BUILD_TOOLS_DIR/apksigner" ]; then
+            echo "::error::Required Android build-tools (aapt2, apksigner) not found under $SDK_ROOT/build-tools"
+            exit 1
+          fi
+
+          mkdir -p "$TMP_WORK_DIR/keystore"
+          if [ "$BUILD_VARIANT" = "release" ]; then
+            python3 - << 'PYEOF'
+          import base64
+          import os
+          import sys
+
+          raw_b64 = (os.environ.get("ATLAS_RELEASE_KEYSTORE_BASE64") or "").strip()
+          if not raw_b64:
+              print("::error::Empty ATLAS_RELEASE_KEYSTORE_BASE64 secret", file=sys.stderr)
+              sys.exit(1)
+          decoded = base64.b64decode(raw_b64)
+          ks_path = os.path.join(os.environ["TMP_WORK_DIR"], "keystore", "release.jks")
+          with open(ks_path, "wb") as f:
+              f.write(decoded)
+          os.chmod(ks_path, 0o600)
+          PYEOF
+            KEYSTORE_PATH="$TMP_WORK_DIR/keystore/release.jks"
+          else
+            python3 - << 'PYEOF'
+          import base64
+          import os
+
+          with open("debug.keystore.base64", "r", encoding="utf-8") as f:
+              raw_b64 = f.read().strip()
+          decoded = base64.b64decode(raw_b64)
+          with open("debug.keystore", "wb") as out:
+              out.write(decoded)
+          os.chmod("debug.keystore", 0o600)
+          PYEOF
+            KEYSTORE_PATH="${PWD}/debug.keystore"
+          fi
+
+          {
+            echo "build_tools_dir=${BUILD_TOOLS_DIR}"
+            echo "keystore_path=${KEYSTORE_PATH}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Prepared Android build environment (build-tools: ${BUILD_TOOLS_DIR}, variant: ${BUILD_VARIANT})."
+
+      - name: Step 6a - Run unbundled & Stage D fallback unit tests (before GGUF asset staging)
+        run: |
+          set -euo pipefail
+          ./gradlew :app:testDebugUnitTest \
+            --tests "com.example.AtlasNavigationAndProfileTest" \
+            --tests "com.example.DatabaseMigrationTest" \
+            --tests "com.example.ExampleUnitTest" \
+            --tests "com.example.MouseLogicUnitTest" \
+            --tests "com.example.Option1NetworkAndBackupTest" \
+            --tests "com.example.StageBLiveWebResearchTest" \
+            --tests "com.example.StageCLocalAiStabilizationTest" \
+            --tests "com.example.StageDHybridModelProvisioningTest" \
+            --tests "com.example.StageGCoreGovernanceTest" \
+            -PenablePlayAssetDelivery=false \
+            --max-workers=2 \
+            --no-daemon \
+            --no-configuration-cache \
+            --continue \
+            --console=plain
+
+      - name: Step 6b - Stage verified GGUF into APK assets and run bundled PostMigrationValidationTest
+        env:
+          STAGED_MODEL_PATH: ${{ steps.model_verify.outputs.staged_model_path }}
+          ASSET_PATH: ${{ steps.manifest_check.outputs.asset_path }}
+          EXPECTED_SIZE: ${{ steps.manifest_check.outputs.expected_size }}
+          EXPECTED_SHA256: ${{ steps.manifest_check.outputs.expected_sha256 }}
+        run: |
+          set -euo pipefail
+          DEST_PATH="app/src/main/assets/${ASSET_PATH}"
+          mkdir -p "$(dirname "$DEST_PATH")"
+          cp -f "$STAGED_MODEL_PATH" "$DEST_PATH"
+
+          python3 - << 'PYEOF'
+          import hashlib
+          import os
+          import sys
+
+          dest = os.path.join("app/src/main/assets", os.environ["ASSET_PATH"])
+          expected_size = int(os.environ["EXPECTED_SIZE"])
+          expected_sha = os.environ["EXPECTED_SHA256"].strip().lower()
+
+          actual_size = os.path.getsize(dest)
+          if actual_size != expected_size:
+              print(f"::error::Staged asset size {actual_size} != {expected_size}", file=sys.stderr)
+              sys.exit(1)
+
+          h = hashlib.sha256()
+          with open(dest, "rb") as f:
+              for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                  h.update(chunk)
+          actual_sha = h.hexdigest().lower()
+          if actual_sha != expected_sha:
+              print(f"::error::Staged asset SHA-256 {actual_sha} != {expected_sha}", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Verified staged APK asset at {dest}: {actual_size} bytes, SHA-256={actual_sha}")
+          PYEOF
+
+          ./gradlew :app:testDebugUnitTest \
+            --tests "com.example.PostMigrationValidationTest" \
+            -PenablePlayAssetDelivery=false \
+            --max-workers=2 \
+            --no-daemon \
+            --no-configuration-cache \
+            --continue \
+            --console=plain
+
+      - name: Step 7 - Build standalone APK (without Play Asset Delivery)
+        id: apk_build
+        env:
+          GRADLE_TASK: ${{ steps.repo_check.outputs.gradle_task }}
+          BUILD_VARIANT: ${{ steps.repo_check.outputs.build_variant }}
+          KEYSTORE_PATH: ${{ steps.build_env.outputs.keystore_path }}
+          STORE_PASSWORD: ${{ secrets.ATLAS_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ATLAS_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ./gradlew "${GRADLE_TASK}" \
+            -PenablePlayAssetDelivery=false \
+            --max-workers=2 \
+            --no-daemon \
+            --no-configuration-cache \
+            --console=plain
+
+          python3 - << 'PYEOF'
+          import glob
+          import os
+          import sys
+
+          variant = os.environ["BUILD_VARIANT"]
+          out_dir = os.path.join("app", "build", "outputs", "apk", variant)
+          apks = [
+              p for p in glob.glob(os.path.join(out_dir, "*.apk"))
+              if not p.endswith("-unsigned.apk")
+          ]
+          if len(apks) != 1:
+              print(f"::error::Expected exactly 1 signed APK in {out_dir}, found: {apks}", file=sys.stderr)
+              sys.exit(1)
+
+          raw_apk_path = os.path.abspath(apks[0])
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"raw_apk_path={raw_apk_path}\n")
+          print(f"Built standalone APK: {raw_apk_path}")
+          PYEOF
+
+      - name: Step 8 - Independently verify built APK metadata, signature & packaged GGUF payload
+        env:
+          RAW_APK_PATH: ${{ steps.apk_build.outputs.raw_apk_path }}
+          BUILD_TOOLS_DIR: ${{ steps.build_env.outputs.build_tools_dir }}
+          EXPECTED_APP_ID: ${{ steps.repo_check.outputs.application_id }}
+          EXPECTED_VER_CODE: ${{ steps.repo_check.outputs.version_code }}
+          EXPECTED_VER_NAME: ${{ steps.repo_check.outputs.version_name }}
+          ASSET_PATH: ${{ steps.manifest_check.outputs.asset_path }}
+          EXPECTED_SIZE: ${{ steps.manifest_check.outputs.expected_size }}
+          EXPECTED_SHA256: ${{ steps.manifest_check.outputs.expected_sha256 }}
+          EXPECTED_GGUF_VERSION: ${{ steps.manifest_check.outputs.gguf_version }}
+        run: |
+          set -euo pipefail
+          AAPT2="${BUILD_TOOLS_DIR}/aapt2"
+          APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
+
+          echo "=== aapt2 dump badging ==="
+          BADGING_OUT="$("$AAPT2" dump badging "$RAW_APK_PATH")"
+          echo "$BADGING_OUT" | head -n 5
+
+          echo "=== apksigner verify ==="
+          "$APKSIGNER" verify --verbose --print-certs "$RAW_APK_PATH"
+
+          BADGING_OUT="$BADGING_OUT" python3 - << 'PYEOF'
+          import hashlib
+          import os
+          import re
+          import struct
+          import sys
+          import zipfile
+
+          apk_path = os.environ["RAW_APK_PATH"]
+          badging = os.environ["BADGING_OUT"]
+          expected_app_id = os.environ["EXPECTED_APP_ID"]
+          expected_ver_code = os.environ["EXPECTED_VER_CODE"]
+          expected_ver_name = os.environ["EXPECTED_VER_NAME"]
+          expected_zip_entry = "assets/" + os.environ["ASSET_PATH"]
+          expected_size = int(os.environ["EXPECTED_SIZE"])
+          expected_sha = os.environ["EXPECTED_SHA256"].strip().lower()
+          expected_gguf_ver = int(os.environ["EXPECTED_GGUF_VERSION"])
+
+          pkg_m = re.search(r"package:\s+name='([^']+)'\s+versionCode='([^']+)'\s+versionName='([^']+)'", badging)
+          if not pkg_m:
+              print("::error::Failed to parse package metadata from aapt2 output", file=sys.stderr)
+              sys.exit(1)
+
+          pkg_name, ver_code, ver_name = pkg_m.groups()
+          if pkg_name != expected_app_id or ver_code != expected_ver_code or ver_name != expected_ver_name:
+              print(
+                  f"::error::APK metadata mismatch: got ({pkg_name}, {ver_code}, {ver_name}), "
+                  f"expected ({expected_app_id}, {expected_ver_code}, {expected_ver_name})",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          with zipfile.ZipFile(apk_path, "r") as zf:
+              all_names = zf.namelist()
+              gguf_entries = [n for n in all_names if n.lower().endswith(".gguf")]
+              if gguf_entries != [expected_zip_entry]:
+                  print(
+                      f"::error::Expected single GGUF entry [{expected_zip_entry}] in APK, found {gguf_entries}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+              pad_entries = [n for n in all_names if "assetpack" in n.lower() or "smollm2_model" in n.lower()]
+              if pad_entries:
+                  print(f"::error::Unexpected PAD entries found in standalone APK: {pad_entries}", file=sys.stderr)
+                  sys.exit(1)
+
+              info = zf.getinfo(expected_zip_entry)
+              if info.compress_type != zipfile.ZIP_STORED:
+                  print(
+                      f"::error::Packaged GGUF must be ZIP_STORED (uncompressed), got compress_type={info.compress_type}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              if info.file_size != expected_size or info.compress_size != expected_size:
+                  print(
+                      f"::error::Packaged GGUF size mismatch: file_size={info.file_size}, compress_size={info.compress_size}, expected={expected_size}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+              hasher = hashlib.sha256()
+              total_read = 0
+              header_bytes = b""
+              with zf.open(info, "r") as mf:
+                  while True:
+                      chunk = mf.read(1024 * 1024)
+                      if not chunk:
+                          break
+                      if len(header_bytes) < 24:
+                          header_bytes += chunk[: 24 - len(header_bytes)]
+                      total_read += len(chunk)
+                      hasher.update(chunk)
+
+              if total_read != expected_size:
+                  print(f"::error::Extracted GGUF stream size {total_read} != {expected_size}", file=sys.stderr)
+                  sys.exit(1)
+              actual_sha = hasher.hexdigest().lower()
+              if actual_sha != expected_sha:
+                  print(f"::error::Packaged GGUF SHA-256 mismatch: {actual_sha} != {expected_sha}", file=sys.stderr)
+                  sys.exit(1)
+
+              if len(header_bytes) < 24 or header_bytes[:4] != b"GGUF":
+                  print("::error::Packaged GGUF header missing GGUF magic", file=sys.stderr)
+                  sys.exit(1)
+              (ver,) = struct.unpack("<I", header_bytes[4:8])
+              tensor_cnt, kv_cnt = struct.unpack("<QQ", header_bytes[8:24])
+              if ver != expected_gguf_ver or tensor_cnt == 0:
+                  print(f"::error::Packaged GGUF header invalid: version={ver}, tensor_count={tensor_cnt}", file=sys.stderr)
+                  sys.exit(1)
+
+          print(
+              f"APK inspection PASSED: {pkg_name} v{ver_name} (vc={ver_code}), "
+              f"embedded {expected_zip_entry} verified ({expected_size} bytes uncompressed, SHA-256={actual_sha}, GGUFv{ver}, tensors={tensor_cnt})."
+          )
+          PYEOF
+
+      - name: Step 9 - Prepare final renamed APK, generate SHA-256 checksum & release notes
+        id: dist_prep
+        env:
+          TMP_WORK_DIR: ${{ runner.temp }}/atlas-release
+          RAW_APK_PATH: ${{ steps.apk_build.outputs.raw_apk_path }}
+          APK_FILENAME: ${{ steps.repo_check.outputs.apk_filename }}
+          SHA_FILENAME: ${{ steps.repo_check.outputs.sha_filename }}
+          RELEASE_TAG: ${{ steps.repo_check.outputs.release_tag }}
+          BUILD_VARIANT: ${{ steps.repo_check.outputs.build_variant }}
+          SIGNING_MODE: ${{ steps.repo_check.outputs.signing_mode }}
+          APP_ID: ${{ steps.repo_check.outputs.application_id }}
+          VER_NAME: ${{ steps.repo_check.outputs.version_name }}
+          VER_CODE: ${{ steps.repo_check.outputs.version_code }}
+          MIN_SDK: ${{ steps.repo_check.outputs.min_sdk }}
+          TARGET_SDK: ${{ steps.repo_check.outputs.target_sdk }}
+          MODEL_NAME: ${{ steps.manifest_check.outputs.model_name }}
+          MODEL_ID: ${{ steps.manifest_check.outputs.model_id }}
+          MODEL_VERSION: ${{ steps.manifest_check.outputs.model_version }}
+          QUANTIZATION: ${{ steps.manifest_check.outputs.quantization }}
+          ARCHITECTURE: ${{ steps.manifest_check.outputs.architecture }}
+          CONTEXT_LEN: ${{ steps.manifest_check.outputs.context_length }}
+          CHAT_TEMPLATE: ${{ steps.manifest_check.outputs.chat_template }}
+          MODEL_LICENSE: ${{ steps.manifest_check.outputs.license }}
+          SOURCE_REPO: ${{ steps.manifest_check.outputs.source_repo }}
+          UPSTREAM_REPO: ${{ steps.manifest_check.outputs.upstream_repo }}
+          IMMUTABLE_COMMIT: ${{ steps.manifest_check.outputs.immutable_commit }}
+          MODEL_SHA256: ${{ steps.model_verify.outputs.verified_sha256 }}
+          MODEL_SIZE: ${{ steps.model_verify.outputs.verified_size }}
+          TENSOR_COUNT: ${{ steps.model_verify.outputs.tensor_count }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          DIST_DIR="${TMP_WORK_DIR}/dist"
+          mkdir -p "$DIST_DIR"
+
+          FINAL_APK_PATH="${DIST_DIR}/${APK_FILENAME}"
+          FINAL_SHA_PATH="${DIST_DIR}/${SHA_FILENAME}"
+          NOTES_PATH="${DIST_DIR}/RELEASE_NOTES.md"
+
+          cp -f "$RAW_APK_PATH" "$FINAL_APK_PATH"
+          (
+            cd "$DIST_DIR"
+            sha256sum "$APK_FILENAME" > "$SHA_FILENAME"
+            sha256sum -c "$SHA_FILENAME"
+          )
+
+          APK_SIZE_BYTES="$(wc -c < "$FINAL_APK_PATH" | tr -d '[:space:]')"
+          APK_SHA256="$(awk '{print $1}' "$FINAL_SHA_PATH")"
+
+          APK_SIZE_BYTES="$APK_SIZE_BYTES" APK_SHA256="$APK_SHA256" NOTES_PATH="$NOTES_PATH" python3 - << 'PYEOF'
+          import os
+          import textwrap
+
+          variant = os.environ["BUILD_VARIANT"]
+          signing_note = (
+              "Signed with configured release upload keystore (`release` signingConfig)."
+              if variant == "release"
+              else "Signed with repository debug keystore (`debugConfig`) for GitHub testing/development; configure `ATLAS_RELEASE_KEYSTORE_BASE64`, `ATLAS_STORE_PASSWORD`, and `ATLAS_KEY_PASSWORD` secrets for release-signed builds."
+          )
+
+          notes = textwrap.dedent(f"""
+          ## ATLAS Standalone Android Release (`{os.environ['RELEASE_TAG']}`)
+
+          **Source Commit:** `{os.environ['COMMIT_SHA']}`
+          **Build Variant:** `{variant}` ({signing_note})
+
+          ### Application Metadata
+          - **Application ID:** `{os.environ['APP_ID']}`
+          - **Version Name / Code:** `{os.environ['VER_NAME']}` (`versionCode={os.environ['VER_CODE']}`)
+          - **Android SDK:** `minSdk {os.environ['MIN_SDK']}` / `targetSdk {os.environ['TARGET_SDK']}`
+          - **APK Asset:** `{os.environ['APK_FILENAME']}` (`{os.environ['APK_SIZE_BYTES']}` bytes)
+          - **APK SHA-256:** `{os.environ['APK_SHA256']}`
+
+          ### Bundled Offline Core Model Identity
+          - **Model:** {os.environ['MODEL_NAME']} (`{os.environ['MODEL_ID']}` v`{os.environ['MODEL_VERSION']}`)
+          - **Format & Quantization:** GGUF v3 / `{os.environ['QUANTIZATION']}` (`{os.environ['ARCHITECTURE']}`, `ctx={os.environ['CONTEXT_LEN']}`, `{os.environ['CHAT_TEMPLATE']}`, tensors={os.environ['TENSOR_COUNT']})
+          - **Packaged Asset Path:** `assets/models/smollm2_360m.gguf` (`ZIP_STORED` uncompressed)
+          - **Model Size:** `{os.environ['MODEL_SIZE']}` bytes
+          - **Model SHA-256:** `{os.environ['MODEL_SHA256']}`
+          - **Conversion Repo & Commit:** `{os.environ['SOURCE_REPO']}` @ `{os.environ['IMMUTABLE_COMMIT']}`
+          - **Upstream Base Model & License:** `{os.environ['UPSTREAM_REPO']}` (`{os.environ['MODEL_LICENSE']}`)
+
+          ### Automated Verification Checks Passed
+          - Canonical model manifest (`config/atlas-model-manifest.json`) verified against approved identity
+          - Pinned Hugging Face GGUF binary streamed, size-checked, SHA-256 verified, and GGUF v3 tensor/metadata validated
+          - Unbundled/PAD-fallback unit test suite + bundled `PostMigrationValidationTest` passed
+          - Built APK verified with `aapt2 dump badging`, `apksigner verify`, and direct APK ZIP GGUF extraction checksum verification
+
+          ### Installation & Checksum Verification
+          - Standalone offline APK: all weights are bundled inside the APK; no in-app model download or separate installer is needed.
+          - Verify download integrity locally: `sha256sum -c {os.environ['SHA_FILENAME']}`
+          """).lstrip()
+
+          with open(os.environ["NOTES_PATH"], "w", encoding="utf-8") as f:
+              f.write(notes)
+          PYEOF
+
+          {
+            echo "final_apk_path=${FINAL_APK_PATH}"
+            echo "final_sha_path=${FINAL_SHA_PATH}"
+            echo "notes_path=${NOTES_PATH}"
+            echo "apk_size_bytes=${APK_SIZE_BYTES}"
+            echo "apk_sha256=${APK_SHA256}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Step 10 - Create immutable GitHub Release & attach standalone APK + SHA-256
+        id: publish_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.repo_check.outputs.release_tag }}
+          BUILD_VARIANT: ${{ steps.repo_check.outputs.build_variant }}
+          IS_PRERELEASE: ${{ steps.repo_check.outputs.is_prerelease }}
+          FINAL_APK_PATH: ${{ steps.dist_prep.outputs.final_apk_path }}
+          FINAL_SHA_PATH: ${{ steps.dist_prep.outputs.final_sha_path }}
+          NOTES_PATH: ${{ steps.dist_prep.outputs.notes_path }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          # Re-check immutability immediately prior to release creation
+          if [ -n "$(git ls-remote --tags origin "refs/tags/${RELEASE_TAG}")" ]; then
+            echo "::error::Tag '${RELEASE_TAG}' already exists on origin. Aborting release creation."
+            exit 1
+          fi
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "::error::GitHub Release '${RELEASE_TAG}' already exists. Aborting release creation."
+            exit 1
+          fi
+
+          PRERELEASE_ARG=()
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            PRERELEASE_ARG=(--prerelease)
+          fi
+
+          if [ "$BUILD_VARIANT" = "release" ]; then
+            RELEASE_TITLE="ATLAS ${RELEASE_TAG} (Standalone Release APK)"
+          else
+            RELEASE_TITLE="ATLAS ${RELEASE_TAG} (Standalone Debug APK)"
+          fi
+
+          RELEASE_URL="$(gh release create "$RELEASE_TAG" \
+            "$FINAL_APK_PATH" \
+            "$FINAL_SHA_PATH" \
+            --target "$COMMIT_SHA" \
+            --title "$RELEASE_TITLE" \
+            --notes-file "$NOTES_PATH" \
+            ${PRERELEASE_ARG[@]+"${PRERELEASE_ARG[@]}"})"
+
+          echo "release_url=${RELEASE_URL}" >> "$GITHUB_OUTPUT"
+          echo "Published GitHub Release: ${RELEASE_URL}"
+
+      - name: Step 11a - Write GitHub Actions workflow summary
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          RELEASE_TAG: ${{ steps.repo_check.outputs.release_tag }}
+          BUILD_VARIANT: ${{ steps.repo_check.outputs.build_variant }}
+          SIGNING_MODE: ${{ steps.repo_check.outputs.signing_mode }}
+          APK_FILENAME: ${{ steps.repo_check.outputs.apk_filename }}
+          APK_SIZE_BYTES: ${{ steps.dist_prep.outputs.apk_size_bytes }}
+          APK_SHA256: ${{ steps.dist_prep.outputs.apk_sha256 }}
+          MODEL_SHA256: ${{ steps.model_verify.outputs.verified_sha256 }}
+          MODEL_SIZE: ${{ steps.model_verify.outputs.verified_size }}
+          RELEASE_URL: ${{ steps.publish_release.outputs.release_url }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## ATLAS Stage E Release Pipeline Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Job Status | \`${JOB_STATUS:-unknown}\` |"
+            echo "| Release Tag | \`${RELEASE_TAG:-N/A}\` |"
+            echo "| Build Variant | \`${BUILD_VARIANT:-N/A}\` (\`${SIGNING_MODE:-N/A}\`) |"
+            echo "| Standalone APK | \`${APK_FILENAME:-N/A}\` |"
+            echo "| APK Size (bytes) | \`${APK_SIZE_BYTES:-N/A}\` |"
+            echo "| APK SHA-256 | \`${APK_SHA256:-N/A}\` |"
+            echo "| Embedded Model Size | \`${MODEL_SIZE:-N/A}\` |"
+            echo "| Embedded Model SHA-256 | \`${MODEL_SHA256:-N/A}\` |"
+            echo "| GitHub Release URL | ${RELEASE_URL:-Not created} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Step 11b - Clean up temporary GGUF binaries, APK artifacts, and decoded keystores
+        if: always()
+        env:
+          TMP_WORK_DIR: ${{ runner.temp }}/atlas-release
+        run: |
+          set -euo pipefail
+          rm -f app/src/main/assets/models/*.gguf
+          rm -f smollm2_model/src/main/assets/models/*.gguf
+          rm -f debug.keystore
+          rm -rf "$TMP_WORK_DIR"
+          echo "Cleanup completed; workspace GGUF status:"
+          git status --short

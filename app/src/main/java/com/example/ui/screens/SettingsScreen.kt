@@ -222,6 +222,14 @@ fun SettingsScreen(
                     label = "Weight Package",
                     value = weightPackageLabel
                 )
+                CoreTelemetryRow(
+                    label = "Delivery Source",
+                    value = model.deliveryMethod?.label ?: "APK / PAD (Absent)"
+                )
+                CoreTelemetryRow(
+                    label = "Verified Revision",
+                    value = "${model.sourceRepository.substringAfter("/")} @ ${model.immutableCommit.take(7)}"
+                )
                 val aiConfigManifest = uiState.coreGovernance.manifests.firstOrNull { it.componentId == "sc_ai_model_config" }
                 val (cfgCtx, cfgMaxTok, cfgTemp) = androidx.compose.runtime.remember(aiConfigManifest?.configSnapshotJson) {
                     try {
