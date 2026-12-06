@@ -657,7 +657,7 @@ jobs:
           PYEOF
 
       - name: Step 5 - Set up Java 21 & Android build environment
-        uses: actions/setup-java@99b8673ff6ca8ef8451430610931af7a3df0d3fa # v4.2.2
+        uses: actions/setup-java@v4 # v4.2.2
         with:
           distribution: temurin
           java-version: "21"
