@@ -975,11 +975,14 @@ jobs:
           keystore_path = os.environ["KEYSTORE_PATH"]
 
           if build_variant == "debug":
-              signer_m = re.search(r"Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]{64})", apksigner_out)
-              if not signer_m:
-                  print("::error::Failed to extract Signer #1 SHA-256 digest from apksigner output", file=sys.stderr)
+              signer_matches = re.findall(
+                  r"(?im)^.*\b(?:V[1-4](?:\.\d+)?\s+Signer(?:\s*\([^)]*\))?:?|Signer\s+#\d+)\s+certificate SHA-256 digest:\s*([0-9a-fA-F]{64})\s*$",
+                  apksigner_out,
+              )
+              if not signer_matches:
+                  print("::error::Failed to extract any valid signer certificate SHA-256 digest from apksigner output", file=sys.stderr)
                   sys.exit(1)
-              apk_cert_fp = signer_m.group(1).lower()
+              signer_digests = {d.lower() for d in signer_matches}
 
               keytool_bin = shutil.which("keytool")
               if not keytool_bin and os.environ.get("JAVA_HOME"):
@@ -1012,13 +1015,16 @@ jobs:
                   print("::error::Unable to parse SHA-256 fingerprint from debug keystore", file=sys.stderr)
                   sys.exit(1)
               ks_cert_fp = fp_m.group(1).replace(":", "").lower()
-              if apk_cert_fp != ks_cert_fp:
+              if not re.fullmatch(r"[0-9a-f]{64}", ks_cert_fp):
+                  print("::error::Malformed SHA-256 fingerprint parsed from debug keystore", file=sys.stderr)
+                  sys.exit(1)
+              if signer_digests != {ks_cert_fp}:
                   print(
-                      f"::error::APK signer certificate fingerprint {apk_cert_fp} does not match debug keystore {ks_cert_fp}",
+                      f"::error::APK signer certificate digests {sorted(signer_digests)} do not match debug keystore {ks_cert_fp}",
                       file=sys.stderr,
                   )
                   sys.exit(1)
-              print(f"Verified APK debug signing certificate matches keystore SHA-256 fingerprint: {apk_cert_fp}")
+              print(f"Verified APK debug signing certificate matches keystore SHA-256 fingerprint: {ks_cert_fp}")
 
           expected_app_id = os.environ["EXPECTED_APP_ID"]
           expected_ver_code = os.environ["EXPECTED_VER_CODE"]
