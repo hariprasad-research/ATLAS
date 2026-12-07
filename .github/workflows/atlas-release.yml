@@ -46,6 +46,7 @@ jobs:
           HAS_RELEASE_KEYSTORE: ${{ secrets.ATLAS_RELEASE_KEYSTORE_BASE64 != '' }}
           HAS_STORE_PASSWORD: ${{ secrets.ATLAS_STORE_PASSWORD != '' }}
           HAS_KEY_PASSWORD: ${{ secrets.ATLAS_KEY_PASSWORD != '' }}
+          HAS_DEBUG_KEYSTORE_SECRET: ${{ secrets.DEBUG_KEYSTORE_BASE64 != '' }}
         run: |
           set -euo pipefail
 
@@ -137,12 +138,16 @@ jobs:
           else:
               build_variant = "release" if has_release_secrets else "debug"
 
-          if build_variant == "debug" and not os.path.isfile("debug.keystore.base64"):
-              print("::error::Missing debug.keystore.base64 for debug APK signing", file=sys.stderr)
-              sys.exit(1)
+          if build_variant == "release":
+              signing_mode = "release_upload_keystore"
+          elif os.environ.get("HAS_DEBUG_KEYSTORE_SECRET") == "true":
+              signing_mode = "debug_keystore_secret"
+          elif os.path.isfile("debug.keystore.base64"):
+              signing_mode = "debug_keystore_repo"
+          else:
+              signing_mode = "debug_keystore_ephemeral"
 
           gradle_task = ":app:assembleRelease" if build_variant == "release" else ":app:assembleDebug"
-          signing_mode = "release_upload_keystore" if build_variant == "release" else "debug_keystore_repo"
           is_prerelease = "false" if build_variant == "release" else "true"
           apk_filename = f"ATLAS-{release_tag}-{build_variant}.apk"
           sha_filename = f"{apk_filename}.sha256"
@@ -667,8 +672,10 @@ jobs:
         id: build_env
         env:
           BUILD_VARIANT: ${{ steps.repo_check.outputs.build_variant }}
+          SIGNING_MODE: ${{ steps.repo_check.outputs.signing_mode }}
           TMP_WORK_DIR: ${{ runner.temp }}/atlas-release
           ATLAS_RELEASE_KEYSTORE_BASE64: ${{ secrets.ATLAS_RELEASE_KEYSTORE_BASE64 }}
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
           set -euo pipefail
           chmod +x ./gradlew
@@ -689,6 +696,7 @@ jobs:
           if [ "$BUILD_VARIANT" = "release" ]; then
             python3 - << 'PYEOF'
           import base64
+          import binascii
           import os
           import sys
 
@@ -696,7 +704,14 @@ jobs:
           if not raw_b64:
               print("::error::Empty ATLAS_RELEASE_KEYSTORE_BASE64 secret", file=sys.stderr)
               sys.exit(1)
-          decoded = base64.b64decode(raw_b64)
+          try:
+              decoded = base64.b64decode(raw_b64, validate=False)
+          except (binascii.Error, ValueError) as exc:
+              print(f"::error::Invalid base64 encoding in ATLAS_RELEASE_KEYSTORE_BASE64: {exc}", file=sys.stderr)
+              sys.exit(1)
+          if not decoded:
+              print("::error::Decoded release keystore is empty", file=sys.stderr)
+              sys.exit(1)
           ks_path = os.path.join(os.environ["TMP_WORK_DIR"], "keystore", "release.jks")
           with open(ks_path, "wb") as f:
               f.write(decoded)
@@ -706,14 +721,101 @@ jobs:
           else
             python3 - << 'PYEOF'
           import base64
+          import binascii
           import os
+          import shutil
+          import subprocess
+          import sys
 
-          with open("debug.keystore.base64", "r", encoding="utf-8") as f:
-              raw_b64 = f.read().strip()
-          decoded = base64.b64decode(raw_b64)
-          with open("debug.keystore", "wb") as out:
-              out.write(decoded)
-          os.chmod("debug.keystore", 0o600)
+          ks_path = os.path.abspath("debug.keystore")
+          if os.path.exists(ks_path):
+              os.remove(ks_path)
+
+          keytool_bin = shutil.which("keytool")
+          if not keytool_bin and os.environ.get("JAVA_HOME"):
+              candidate = os.path.join(os.environ["JAVA_HOME"], "bin", "keytool")
+              if os.path.isfile(candidate):
+                  keytool_bin = candidate
+          if not keytool_bin:
+              print("::error::JDK keytool executable not found on runner", file=sys.stderr)
+              sys.exit(1)
+
+          secret_b64 = (os.environ.get("DEBUG_KEYSTORE_BASE64") or "").strip()
+          if secret_b64:
+              try:
+                  decoded = base64.b64decode(secret_b64, validate=False)
+              except (binascii.Error, ValueError) as exc:
+                  print(f"::error::Invalid base64 encoding in DEBUG_KEYSTORE_BASE64 secret: {exc}", file=sys.stderr)
+                  sys.exit(1)
+              if not decoded:
+                  print("::error::Decoded DEBUG_KEYSTORE_BASE64 secret is empty", file=sys.stderr)
+                  sys.exit(1)
+              with open(ks_path, "wb") as out:
+                  out.write(decoded)
+              os.chmod(ks_path, 0o600)
+              source_desc = "DEBUG_KEYSTORE_BASE64 secret"
+          elif os.path.isfile("debug.keystore.base64"):
+              with open("debug.keystore.base64", "r", encoding="utf-8") as f:
+                  raw_b64 = f.read().strip()
+              try:
+                  decoded = base64.b64decode(raw_b64, validate=False)
+              except (binascii.Error, ValueError) as exc:
+                  print(f"::error::Invalid base64 encoding in debug.keystore.base64: {exc}", file=sys.stderr)
+                  sys.exit(1)
+              if not decoded:
+                  print("::error::Decoded debug.keystore.base64 file is empty", file=sys.stderr)
+                  sys.exit(1)
+              with open(ks_path, "wb") as out:
+                  out.write(decoded)
+              os.chmod(ks_path, 0o600)
+              source_desc = "repository debug.keystore.base64"
+          else:
+              gen_env = os.environ.copy()
+              gen_env["ATLAS_DEBUG_KS_PASS"] = "android"
+              gen_res = subprocess.run(
+                  [
+                      keytool_bin,
+                      "-genkeypair",
+                      "-keystore", ks_path,
+                      "-storetype", "PKCS12",
+                      "-storepass:env", "ATLAS_DEBUG_KS_PASS",
+                      "-alias", "androiddebugkey",
+                      "-keypass:env", "ATLAS_DEBUG_KS_PASS",
+                      "-keyalg", "RSA",
+                      "-keysize", "2048",
+                      "-validity", "365",
+                      "-dname", "CN=Android Debug,O=Android,C=US",
+                      "-noprompt",
+                  ],
+                  env=gen_env,
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.PIPE,
+                  text=True,
+              )
+              if gen_res.returncode != 0:
+                  print(f"::error::Failed to generate ephemeral debug keystore: {gen_res.stderr.strip()}", file=sys.stderr)
+                  sys.exit(1)
+              os.chmod(ks_path, 0o600)
+              source_desc = "temporary runner-generated debug keystore"
+
+          verify_env = os.environ.copy()
+          verify_env["ATLAS_DEBUG_KS_PASS"] = "android"
+          chk = subprocess.run(
+              [
+                  keytool_bin,
+                  "-list",
+                  "-keystore", ks_path,
+                  "-alias", "androiddebugkey",
+                  "-storepass:env", "ATLAS_DEBUG_KS_PASS",
+              ],
+              env=verify_env,
+              capture_output=True,
+              text=True,
+          )
+          if chk.returncode != 0 or "androiddebugkey" not in chk.stdout:
+              print(f"::error::Invalid debug keystore from {source_desc}: missing alias androiddebugkey", file=sys.stderr)
+              sys.exit(1)
+          print(f"Prepared debug.keystore cleanly from {source_desc}.")
           PYEOF
             KEYSTORE_PATH="${PWD}/debug.keystore"
           fi
@@ -723,7 +825,7 @@ jobs:
             echo "keystore_path=${KEYSTORE_PATH}"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Prepared Android build environment (build-tools: ${BUILD_TOOLS_DIR}, variant: ${BUILD_VARIANT})."
+          echo "Prepared Android build environment (build-tools: ${BUILD_TOOLS_DIR}, variant: ${BUILD_VARIANT}, signing_mode: ${SIGNING_MODE})."
 
       - name: Step 6a - Run unbundled & Stage D fallback unit tests (before GGUF asset staging)
         run: |
@@ -834,6 +936,8 @@ jobs:
         env:
           RAW_APK_PATH: ${{ steps.apk_build.outputs.raw_apk_path }}
           BUILD_TOOLS_DIR: ${{ steps.build_env.outputs.build_tools_dir }}
+          KEYSTORE_PATH: ${{ steps.build_env.outputs.keystore_path }}
+          BUILD_VARIANT: ${{ steps.repo_check.outputs.build_variant }}
           EXPECTED_APP_ID: ${{ steps.repo_check.outputs.application_id }}
           EXPECTED_VER_CODE: ${{ steps.repo_check.outputs.version_code }}
           EXPECTED_VER_NAME: ${{ steps.repo_check.outputs.version_name }}
@@ -851,18 +955,71 @@ jobs:
           echo "$BADGING_OUT" | head -n 5
 
           echo "=== apksigner verify ==="
-          "$APKSIGNER" verify --verbose --print-certs "$RAW_APK_PATH"
+          APKSIGNER_OUT="$("$APKSIGNER" verify --verbose --print-certs "$RAW_APK_PATH")"
+          echo "$APKSIGNER_OUT"
 
-          BADGING_OUT="$BADGING_OUT" python3 - << 'PYEOF'
+          BADGING_OUT="$BADGING_OUT" APKSIGNER_OUT="$APKSIGNER_OUT" python3 - << 'PYEOF'
           import hashlib
           import os
           import re
+          import shutil
           import struct
+          import subprocess
           import sys
           import zipfile
 
           apk_path = os.environ["RAW_APK_PATH"]
           badging = os.environ["BADGING_OUT"]
+          apksigner_out = os.environ["APKSIGNER_OUT"]
+          build_variant = os.environ["BUILD_VARIANT"]
+          keystore_path = os.environ["KEYSTORE_PATH"]
+
+          if build_variant == "debug":
+              signer_m = re.search(r"Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]{64})", apksigner_out)
+              if not signer_m:
+                  print("::error::Failed to extract Signer #1 SHA-256 digest from apksigner output", file=sys.stderr)
+                  sys.exit(1)
+              apk_cert_fp = signer_m.group(1).lower()
+
+              keytool_bin = shutil.which("keytool")
+              if not keytool_bin and os.environ.get("JAVA_HOME"):
+                  candidate = os.path.join(os.environ["JAVA_HOME"], "bin", "keytool")
+                  if os.path.isfile(candidate):
+                      keytool_bin = candidate
+              if not keytool_bin:
+                  print("::error::JDK keytool executable not found during certificate verification", file=sys.stderr)
+                  sys.exit(1)
+
+              chk_env = os.environ.copy()
+              chk_env["ATLAS_DEBUG_KS_PASS"] = "android"
+              kt_res = subprocess.run(
+                  [
+                      keytool_bin,
+                      "-list",
+                      "-keystore", keystore_path,
+                      "-alias", "androiddebugkey",
+                      "-storepass:env", "ATLAS_DEBUG_KS_PASS",
+                  ],
+                  env=chk_env,
+                  capture_output=True,
+                  text=True,
+              )
+              if kt_res.returncode != 0:
+                  print("::error::Failed to inspect debug keystore certificate fingerprint", file=sys.stderr)
+                  sys.exit(1)
+              fp_m = re.search(r"Certificate fingerprint \(SHA-256\):\s*([0-9A-Fa-f:]+)", kt_res.stdout)
+              if not fp_m:
+                  print("::error::Unable to parse SHA-256 fingerprint from debug keystore", file=sys.stderr)
+                  sys.exit(1)
+              ks_cert_fp = fp_m.group(1).replace(":", "").lower()
+              if apk_cert_fp != ks_cert_fp:
+                  print(
+                      f"::error::APK signer certificate fingerprint {apk_cert_fp} does not match debug keystore {ks_cert_fp}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              print(f"Verified APK debug signing certificate matches keystore SHA-256 fingerprint: {apk_cert_fp}")
+
           expected_app_id = os.environ["EXPECTED_APP_ID"]
           expected_ver_code = os.environ["EXPECTED_VER_CODE"]
           expected_ver_name = os.environ["EXPECTED_VER_NAME"]
@@ -1004,11 +1161,15 @@ jobs:
           import textwrap
 
           variant = os.environ["BUILD_VARIANT"]
-          signing_note = (
-              "Signed with configured release upload keystore (`release` signingConfig)."
-              if variant == "release"
-              else "Signed with repository debug keystore (`debugConfig`) for GitHub testing/development; configure `ATLAS_RELEASE_KEYSTORE_BASE64`, `ATLAS_STORE_PASSWORD`, and `ATLAS_KEY_PASSWORD` secrets for release-signed builds."
-          )
+          signing_mode = os.environ["SIGNING_MODE"]
+          if variant == "release":
+              signing_note = "Signed with configured release upload keystore (`release` signingConfig)."
+          elif signing_mode == "debug_keystore_secret":
+              signing_note = "Signed with `DEBUG_KEYSTORE_BASE64` secret (`debugConfig`) for GitHub testing/development; configure `ATLAS_RELEASE_KEYSTORE_BASE64`, `ATLAS_STORE_PASSWORD`, and `ATLAS_KEY_PASSWORD` secrets for release-signed builds."
+          elif signing_mode == "debug_keystore_repo":
+              signing_note = "Signed with repository `debug.keystore.base64` (`debugConfig`) for GitHub testing/development; configure `ATLAS_RELEASE_KEYSTORE_BASE64`, `ATLAS_STORE_PASSWORD`, and `ATLAS_KEY_PASSWORD` secrets for release-signed builds."
+          else:
+              signing_note = "Signed with temporary runner-generated debug keystore (`debugConfig`) for GitHub testing/development; configure `DEBUG_KEYSTORE_BASE64` or `ATLAS_RELEASE_KEYSTORE_BASE64`, `ATLAS_STORE_PASSWORD`, and `ATLAS_KEY_PASSWORD` secrets for persistent signing identities."
 
           notes = textwrap.dedent(f"""
           ## ATLAS Standalone Android Release (`{os.environ['RELEASE_TAG']}`)
