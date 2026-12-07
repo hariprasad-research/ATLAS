@@ -14,8 +14,29 @@ android {
     applicationId = "com.aistudio.mouse.kxqzy"
     minSdk = 28
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    val baselineVersionCode = 1
+    val baselineVersionName = "1.0"
+    val resolvedVersionCode = providers.gradleProperty("atlasVersionCode")
+      .map { raw ->
+        val parsed = raw.trim().toIntOrNull()
+        require(parsed != null && parsed >= baselineVersionCode) {
+          "Invalid atlasVersionCode='$raw'; expected integer >= $baselineVersionCode"
+        }
+        parsed
+      }
+      .orElse(baselineVersionCode)
+      .get()
+    val resolvedVersionName = providers.gradleProperty("atlasVersionName")
+      .map { raw ->
+        val cleaned = raw.trim()
+        require(cleaned.isNotEmpty()) { "Invalid blank atlasVersionName" }
+        cleaned
+      }
+      .orElse(baselineVersionName)
+      .get()
+
+    versionCode = resolvedVersionCode
+    versionName = resolvedVersionName
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

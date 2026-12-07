@@ -36,11 +36,12 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Step 1 - Validate repository, branch, signing configuration & release tag uniqueness
+      - name: Step 1 - Validate repository, resolve next release version & check signing readiness
         id: repo_check
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REPOSITORY_VAL: ${{ github.repository }}
           GITHUB_REF_NAME_VAL: ${{ github.ref }}
           INPUT_APK_VARIANT: ${{ inputs.apk_variant }}
           HAS_RELEASE_KEYSTORE: ${{ secrets.ATLAS_RELEASE_KEYSTORE_BASE64 != '' }}
@@ -68,10 +69,12 @@ jobs:
             exit 1
           fi
 
-          # Extract Android version metadata from app/build.gradle.kts
+          # Extract baseline Android version metadata and calculate next immutable version
           python3 - << 'PYEOF'
+          import json
           import os
           import re
+          import subprocess
           import sys
 
           gradle_path = "app/build.gradle.kts"
@@ -90,8 +93,14 @@ jobs:
               return m.group(1).strip()
 
           app_id = extract_str(r'applicationId\s*=\s*"([^"]+)"', "applicationId")
-          version_code_str = extract_str(r'\bversionCode\s*=\s*(\d+)', "versionCode")
-          version_name = extract_str(r'\bversionName\s*=\s*"([^"]+)"', "versionName")
+          baseline_vc_str = extract_str(
+              r'(?:val\s+baselineVersionCode\s*=\s*|\bversionCode\s*=\s*)(\d+)',
+              "baselineVersionCode/versionCode",
+          )
+          baseline_ver_name = extract_str(
+              r'(?:val\s+baselineVersionName\s*=\s*|\bversionName\s*=\s*)"([^"]+)"',
+              "baselineVersionName/versionName",
+          )
           min_sdk = extract_str(r'\bminSdk\s*=\s*(\d+)', "minSdk")
           target_sdk = extract_str(r'\btargetSdk\s*=\s*(\d+)', "targetSdk")
 
@@ -103,15 +112,156 @@ jobs:
               print("::error::app/build.gradle.kts must read config/atlas-model-manifest.json", file=sys.stderr)
               sys.exit(1)
 
-          sanitized_ver = re.sub(r"[^A-Za-z0-9._-]", "", version_name)
-          if not sanitized_ver:
-              print(f"::error::Invalid versionName: {version_name!r}", file=sys.stderr)
+          def parse_semver_tuple(ver_str):
+              m = re.fullmatch(r"(\d+)\.(\d+)(?:\.(\d+))?", ver_str.strip())
+              if not m:
+                  raise ValueError(f"Unsupported semantic version format: {ver_str!r}")
+              major = int(m.group(1))
+              minor = int(m.group(2))
+              patch = int(m.group(3)) if m.group(3) is not None else 0
+              return (major, minor, patch)
+
+          def increment_patch(ver_str):
+              major, minor, patch = parse_semver_tuple(ver_str)
+              return f"{major}.{minor}.{patch + 1}"
+
+          VERSION_TAG_RE = re.compile(r"^v(\d+\.\d+(?:\.\d+)?)-vc(\d+)$")
+
+          def fetch_github_releases(repo):
+              res = subprocess.run(
+                  ["gh", "api", "--paginate", f"repos/{repo}/releases", "--jq", ".[]"],
+                  capture_output=True,
+                  text=True,
+              )
+              if res.returncode != 0:
+                  raise RuntimeError(
+                      f"Failed to retrieve GitHub Releases for {repo}: {res.stderr.strip() or res.stdout.strip()}"
+                  )
+              releases = []
+              for line in res.stdout.splitlines():
+                  stripped = line.strip()
+                  if not stripped:
+                      continue
+                  try:
+                      item = json.loads(stripped)
+                  except json.JSONDecodeError as exc:
+                      raise RuntimeError(f"Invalid JSON from GitHub Releases API: {exc}") from exc
+                  if not isinstance(item, dict):
+                      raise RuntimeError("Unexpected non-object entry from GitHub Releases API")
+                  releases.append(item)
+              return releases
+
+          def fetch_remote_tags():
+              res = subprocess.run(
+                  ["git", "ls-remote", "--tags", "origin"],
+                  capture_output=True,
+                  text=True,
+              )
+              if res.returncode != 0:
+                  raise RuntimeError(f"Failed to query origin tags via git ls-remote: {res.stderr.strip()}")
+              tags = set()
+              for line in res.stdout.splitlines():
+                  parts = line.split("\t", 1)
+                  if len(parts) != 2:
+                      continue
+                  ref = parts[1].strip()
+                  if ref.startswith("refs/tags/") and not ref.endswith("^{}"):
+                      tags.add(ref[len("refs/tags/"):])
+              return tags
+
+          def resolve_next_version(baseline_ver, baseline_vc, releases, remote_tags):
+              baseline_semver = parse_semver_tuple(baseline_ver)
+              all_release_tags = {
+                  str(r.get("tag_name") or "").strip()
+                  for r in releases
+                  if str(r.get("tag_name") or "").strip()
+              }
+              published_releases = [r for r in releases if not r.get("draft", False)]
+
+              parsed_published = []
+              unrecognized_published = []
+              for rel in published_releases:
+                  tag = str(rel.get("tag_name") or "").strip()
+                  m = VERSION_TAG_RE.fullmatch(tag)
+                  if not m:
+                      if tag:
+                          unrecognized_published.append(tag)
+                      continue
+                  ver_str = m.group(1)
+                  vc_val = int(m.group(2))
+                  parsed_published.append(
+                      {
+                          "tag": tag,
+                          "version_name": ver_str,
+                          "version_code": vc_val,
+                          "semver": parse_semver_tuple(ver_str),
+                      }
+                  )
+
+              if published_releases and not parsed_published:
+                  raise RuntimeError(
+                      "Existing published GitHub Releases do not match canonical v<ver>-vc<code> pattern "
+                      f"({unrecognized_published}); refusing to guess next version."
+                  )
+
+              all_known_tags = remote_tags | all_release_tags
+              existing_vcs = set()
+              for t in all_known_tags:
+                  m = VERSION_TAG_RE.fullmatch(t)
+                  if m:
+                      existing_vcs.add(int(m.group(2)))
+
+              if not parsed_published:
+                  prev_tag = "none"
+                  next_ver = baseline_ver
+                  next_vc = baseline_vc
+              else:
+                  latest = max(parsed_published, key=lambda x: (x["version_code"], x["semver"]))
+                  prev_tag = latest["tag"]
+                  if baseline_vc > latest["version_code"] and baseline_semver > latest["semver"]:
+                      next_ver = baseline_ver
+                      next_vc = baseline_vc
+                  else:
+                      next_ver = increment_patch(latest["version_name"])
+                      next_vc = latest["version_code"] + 1
+                      if next_vc < baseline_vc:
+                          raise RuntimeError(
+                              f"Calculated versionCode {next_vc} is below baseline {baseline_vc}"
+                          )
+
+              next_tag = f"v{next_ver}-vc{next_vc}"
+              if not re.fullmatch(r"v\d+\.\d+(?:\.\d+)?-vc\d+", next_tag):
+                  raise RuntimeError(f"Generated invalid release tag: {next_tag!r}")
+              if next_tag in all_known_tags:
+                  raise RuntimeError(
+                      f"Calculated release tag '{next_tag}' already exists; refusing to overwrite."
+                  )
+              if next_vc in existing_vcs:
+                  raise RuntimeError(
+                      f"Calculated versionCode {next_vc} is already present on existing tags; refusing to reuse."
+                  )
+              return prev_tag, next_ver, next_vc, next_tag
+
+          repo_slug = (os.environ.get("GITHUB_REPOSITORY_VAL") or "").strip()
+          if not repo_slug or "/" not in repo_slug:
+              print(f"::error::Invalid GITHUB_REPOSITORY value: {repo_slug!r}", file=sys.stderr)
               sys.exit(1)
 
-          release_tag = f"v{sanitized_ver}-vc{version_code_str}"
-          if not re.fullmatch(r"v[A-Za-z0-9._-]+", release_tag):
-              print(f"::error::Invalid computed release tag: {release_tag!r}", file=sys.stderr)
+          try:
+              baseline_vc = int(baseline_vc_str)
+              releases = fetch_github_releases(repo_slug)
+              remote_tags = fetch_remote_tags()
+              prev_release_tag, version_name, version_code, release_tag = resolve_next_version(
+                  baseline_ver_name,
+                  baseline_vc,
+                  releases,
+                  remote_tags,
+              )
+          except Exception as exc:
+              print(f"::error::Automatic version resolution failed: {exc}", file=sys.stderr)
               sys.exit(1)
+
+          version_code_str = str(version_code)
 
           requested_variant = (os.environ.get("INPUT_APK_VARIANT") or "auto").strip().lower()
           if requested_variant not in {"auto", "release", "debug"}:
@@ -155,10 +305,13 @@ jobs:
           output_path = os.environ["GITHUB_OUTPUT"]
           with open(output_path, "a", encoding="utf-8") as out:
               out.write(f"application_id={app_id}\n")
-              out.write(f"version_code={version_code_str}\n")
-              out.write(f"version_name={version_name}\n")
               out.write(f"min_sdk={min_sdk}\n")
               out.write(f"target_sdk={target_sdk}\n")
+              out.write(f"baseline_version_code={baseline_vc_str}\n")
+              out.write(f"baseline_version_name={baseline_ver_name}\n")
+              out.write(f"previous_release_tag={prev_release_tag}\n")
+              out.write(f"version_code={version_code_str}\n")
+              out.write(f"version_name={version_name}\n")
               out.write(f"release_tag={release_tag}\n")
               out.write(f"build_variant={build_variant}\n")
               out.write(f"gradle_task={gradle_task}\n")
@@ -166,22 +319,37 @@ jobs:
               out.write(f"is_prerelease={is_prerelease}\n")
               out.write(f"apk_filename={apk_filename}\n")
               out.write(f"sha_filename={sha_filename}\n")
+
+          print(
+              f"Resolved next release version: {release_tag} "
+              f"(versionName={version_name}, versionCode={version_code_str}, "
+              f"previous={prev_release_tag}, baseline={baseline_ver_name}/vc{baseline_vc_str})"
+          )
           PYEOF
 
           echo "Repository check completed cleanly."
 
-      - name: Step 1b - Verify release tag and GitHub Release do not already exist
+      - name: Step 1b - Verify resolved release tag, versionCode, and GitHub Release do not already exist
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.repo_check.outputs.release_tag }}
+          VERSION_NAME: ${{ steps.repo_check.outputs.version_name }}
+          VERSION_CODE: ${{ steps.repo_check.outputs.version_code }}
+          PREVIOUS_RELEASE_TAG: ${{ steps.repo_check.outputs.previous_release_tag }}
           BUILD_VARIANT: ${{ steps.repo_check.outputs.build_variant }}
         run: |
           set -euo pipefail
-          echo "Resolved release tag: ${RELEASE_TAG} (variant: ${BUILD_VARIANT})"
+          echo "Resolved release tag: ${RELEASE_TAG} (versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}, previous=${PREVIOUS_RELEASE_TAG}, variant=${BUILD_VARIANT})"
 
           existing_tag="$(git ls-remote --tags origin "refs/tags/${RELEASE_TAG}")"
           if [ -n "$existing_tag" ]; then
-            echo "::error::Immutable release tag '${RELEASE_TAG}' already exists on origin. Increment versionCode/versionName in app/build.gradle.kts before releasing."
+            echo "::error::Immutable release tag '${RELEASE_TAG}' already exists on origin. Refusing to overwrite."
+            exit 1
+          fi
+
+          existing_vc_tags="$(git ls-remote --tags origin | grep -E "refs/tags/.*-vc${VERSION_CODE}(\^\{\})?$" || true)"
+          if [ -n "$existing_vc_tags" ]; then
+            echo "::error::An immutable tag with versionCode '${VERSION_CODE}' already exists on origin (${existing_vc_tags}). Refusing to reuse versionCode."
             exit 1
           fi
 
@@ -189,7 +357,7 @@ jobs:
             echo "::error::GitHub Release '${RELEASE_TAG}' already exists. Refusing to overwrite an existing release."
             exit 1
           fi
-          echo "Confirmed release tag '${RELEASE_TAG}' is unused and available."
+          echo "Confirmed release tag '${RELEASE_TAG}' and versionCode=${VERSION_CODE} are unused and available."
 
       - name: Step 2 - Validate authoritative canonical model manifest
         id: manifest_check
@@ -828,6 +996,9 @@ jobs:
           echo "Prepared Android build environment (build-tools: ${BUILD_TOOLS_DIR}, variant: ${BUILD_VARIANT}, signing_mode: ${SIGNING_MODE})."
 
       - name: Step 6a - Run unbundled & Stage D fallback unit tests (before GGUF asset staging)
+        env:
+          VERSION_NAME: ${{ steps.repo_check.outputs.version_name }}
+          VERSION_CODE: ${{ steps.repo_check.outputs.version_code }}
         run: |
           set -euo pipefail
           ./gradlew :app:testDebugUnitTest \
@@ -841,6 +1012,8 @@ jobs:
             --tests "com.example.StageDHybridModelProvisioningTest" \
             --tests "com.example.StageGCoreGovernanceTest" \
             -PenablePlayAssetDelivery=false \
+            -PatlasVersionName="${VERSION_NAME}" \
+            -PatlasVersionCode="${VERSION_CODE}" \
             --max-workers=2 \
             --no-daemon \
             --no-configuration-cache \
@@ -853,6 +1026,8 @@ jobs:
           ASSET_PATH: ${{ steps.manifest_check.outputs.asset_path }}
           EXPECTED_SIZE: ${{ steps.manifest_check.outputs.expected_size }}
           EXPECTED_SHA256: ${{ steps.manifest_check.outputs.expected_sha256 }}
+          VERSION_NAME: ${{ steps.repo_check.outputs.version_name }}
+          VERSION_CODE: ${{ steps.repo_check.outputs.version_code }}
         run: |
           set -euo pipefail
           DEST_PATH="app/src/main/assets/${ASSET_PATH}"
@@ -888,6 +1063,8 @@ jobs:
           ./gradlew :app:testDebugUnitTest \
             --tests "com.example.PostMigrationValidationTest" \
             -PenablePlayAssetDelivery=false \
+            -PatlasVersionName="${VERSION_NAME}" \
+            -PatlasVersionCode="${VERSION_CODE}" \
             --max-workers=2 \
             --no-daemon \
             --no-configuration-cache \
@@ -899,6 +1076,8 @@ jobs:
         env:
           GRADLE_TASK: ${{ steps.repo_check.outputs.gradle_task }}
           BUILD_VARIANT: ${{ steps.repo_check.outputs.build_variant }}
+          VERSION_NAME: ${{ steps.repo_check.outputs.version_name }}
+          VERSION_CODE: ${{ steps.repo_check.outputs.version_code }}
           KEYSTORE_PATH: ${{ steps.build_env.outputs.keystore_path }}
           STORE_PASSWORD: ${{ secrets.ATLAS_STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.ATLAS_KEY_PASSWORD }}
@@ -906,6 +1085,8 @@ jobs:
           set -euo pipefail
           ./gradlew "${GRADLE_TASK}" \
             -PenablePlayAssetDelivery=false \
+            -PatlasVersionName="${VERSION_NAME}" \
+            -PatlasVersionCode="${VERSION_CODE}" \
             --max-workers=2 \
             --no-daemon \
             --no-configuration-cache \
@@ -1227,6 +1408,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.repo_check.outputs.release_tag }}
+          VERSION_CODE: ${{ steps.repo_check.outputs.version_code }}
           BUILD_VARIANT: ${{ steps.repo_check.outputs.build_variant }}
           IS_PRERELEASE: ${{ steps.repo_check.outputs.is_prerelease }}
           FINAL_APK_PATH: ${{ steps.dist_prep.outputs.final_apk_path }}
@@ -1239,6 +1421,11 @@ jobs:
           # Re-check immutability immediately prior to release creation
           if [ -n "$(git ls-remote --tags origin "refs/tags/${RELEASE_TAG}")" ]; then
             echo "::error::Tag '${RELEASE_TAG}' already exists on origin. Aborting release creation."
+            exit 1
+          fi
+          existing_vc_tags_now="$(git ls-remote --tags origin | grep -E "refs/tags/.*-vc${VERSION_CODE}(\^\{\})?$" || true)"
+          if [ -n "$existing_vc_tags_now" ]; then
+            echo "::error::VersionCode '${VERSION_CODE}' already exists on origin (${existing_vc_tags_now}). Aborting release creation."
             exit 1
           fi
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
@@ -1273,6 +1460,9 @@ jobs:
         env:
           JOB_STATUS: ${{ job.status }}
           RELEASE_TAG: ${{ steps.repo_check.outputs.release_tag }}
+          VERSION_NAME: ${{ steps.repo_check.outputs.version_name }}
+          VERSION_CODE: ${{ steps.repo_check.outputs.version_code }}
+          PREVIOUS_RELEASE_TAG: ${{ steps.repo_check.outputs.previous_release_tag }}
           BUILD_VARIANT: ${{ steps.repo_check.outputs.build_variant }}
           SIGNING_MODE: ${{ steps.repo_check.outputs.signing_mode }}
           APK_FILENAME: ${{ steps.repo_check.outputs.apk_filename }}
@@ -1290,6 +1480,8 @@ jobs:
             echo "| --- | --- |"
             echo "| Job Status | \`${JOB_STATUS:-unknown}\` |"
             echo "| Release Tag | \`${RELEASE_TAG:-N/A}\` |"
+            echo "| App Version | \`${VERSION_NAME:-N/A}\` (\`versionCode=${VERSION_CODE:-N/A}\`) |"
+            echo "| Previous Release Reference | \`${PREVIOUS_RELEASE_TAG:-N/A}\` |"
             echo "| Build Variant | \`${BUILD_VARIANT:-N/A}\` (\`${SIGNING_MODE:-N/A}\`) |"
             echo "| Standalone APK | \`${APK_FILENAME:-N/A}\` |"
             echo "| APK Size (bytes) | \`${APK_SIZE_BYTES:-N/A}\` |"
