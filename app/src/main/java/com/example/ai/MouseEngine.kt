@@ -150,7 +150,8 @@ class MouseEngine(
             messages = recentMessages,
             contextInfo = contextInfo,
             temperature = temperature.coerceIn(0.0f, 1.5f),
-            maxTokens = maxTokens.coerceIn(32, 1024)
+            maxTokens = maxTokens.coerceIn(32, 1024),
+            interactionMode = interactionMode.name
         )
 
         var finalResult: GenerationResult? = null
@@ -263,7 +264,8 @@ class MouseEngine(
                 messages = recentMessages,
                 contextInfo = contextInfo,
                 temperature = temperature.coerceIn(0.0f, 1.5f),
-                maxTokens = maxTokens.coerceIn(32, 1024)
+                maxTokens = maxTokens.coerceIn(32, 1024),
+                interactionMode = interactionMode.name
             )
         )
 

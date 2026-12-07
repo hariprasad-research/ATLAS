@@ -1,3 +1,19 @@
 <resources>
     <string name="app_name">ATLAS</string>
+    <string name="header_open_menu_desc">Open navigation menu</string>
+    <string name="header_open_settings_desc">Open Settings</string>
+    <string name="header_open_profile_desc">Open Personal Knowledge Profile</string>
+    <string name="chat_welcome_title">How can ATLAS assist you?</string>
+    <string name="chat_welcome_subtitle">Private, on-device intelligence tailored to your context.</string>
+    <string name="chat_suggested_prompts_label">Try asking</string>
+    <string name="chat_composer_placeholder">Message ATLAS (%1$s)…</string>
+    <string name="chat_attach_desc">Attach file or document</string>
+    <string name="chat_voice_start_desc">Start voice input</string>
+    <string name="chat_voice_stop_desc">Stop voice input</string>
+    <string name="chat_send_desc">Send message</string>
+    <string name="chat_stop_generation_desc">Stop generation</string>
+    <string name="chat_listening_indicator">Listening…</string>
+    <string name="chat_copy_response_desc">Copy response</string>
+    <string name="chat_copied_feedback">Copied</string>
+    <string name="chat_speak_response_desc">Read response aloud</string>
 </resources>

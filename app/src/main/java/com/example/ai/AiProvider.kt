@@ -10,7 +10,8 @@ data class GenerationRequest(
     val contextInfo: String = "",
     val systemPromptOverride: String? = null,
     val temperature: Float = 0.7f,
-    val maxTokens: Int = 256
+    val maxTokens: Int = 256,
+    val interactionMode: String = "SEARCH"
 )
 
 data class GenerationResult(
@@ -22,7 +23,13 @@ data class GenerationResult(
     val confidence: Float = 1.0f,
     val latencyMs: Long = 0L,
     val wasCancelled: Boolean = false,
-    val error: String? = null
+    val error: String? = null,
+    val modelId: String? = null,
+    val modelName: String? = null,
+    val tokensGenerated: Int = 0,
+    val tokensPerSecond: Double = 0.0,
+    val peakMemoryMb: Long = 0L,
+    val activeSkillIds: List<String> = emptyList()
 )
 
 data class ProviderAvailability(
@@ -34,6 +41,7 @@ data class ProviderAvailability(
 
 enum class CoreAiReadiness {
     PROVISIONING,
+    VERIFYING,
     READY_STANDBY,
     LOADING,
     LOADED,

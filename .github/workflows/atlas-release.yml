@@ -444,10 +444,17 @@ jobs:
           print("Authoritative canonical manifest verified successfully.")
           PYEOF
 
+      - name: Step 3a - Cache verified SmolLM2 360M GGUF artifact outside Git
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/atlas/models
+          key: atlas-gguf-${{ hashFiles('config/atlas-model-manifest.json') }}
+
       - name: Step 3 & 4 - Retrieve pinned GGUF artifact & verify SHA-256, size, and GGUF v3 structure
         id: model_verify
         env:
           TMP_WORK_DIR: ${{ runner.temp }}/atlas-release
+          ATLAS_MODEL_CACHE_DIR: ${{ env.HOME }}/.cache/atlas/models
           PINNED_URL: ${{ steps.manifest_check.outputs.pinned_url }}
           MODEL_FILENAME: ${{ steps.manifest_check.outputs.filename }}
           EXPECTED_SIZE: ${{ steps.manifest_check.outputs.expected_size }}
@@ -457,7 +464,7 @@ jobs:
           EXPECTED_CTX: ${{ steps.manifest_check.outputs.context_length }}
         run: |
           set -euo pipefail
-          mkdir -p "$TMP_WORK_DIR"
+          mkdir -p "$TMP_WORK_DIR" "$ATLAS_MODEL_CACHE_DIR"
           python3 - << 'PYEOF'
           import bisect
           import hashlib
@@ -574,8 +581,26 @@ jobs:
                   f"Insufficient runner disk space: free={disk.free} bytes, required={required_free} bytes"
               )
 
-          stage_file = os.path.join(tmp_dir, model_filename)
+          stage_file = os.path.join(os.environ["ATLAS_MODEL_CACHE_DIR"], model_filename)
           part_file = stage_file + ".part"
+
+          def verify_existing_file(path):
+              if not os.path.isfile(path):
+                  return None
+              actual_sz = os.path.getsize(path)
+              if actual_sz != expected_size:
+                  return None
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  while True:
+                      chunk = f.read(CHUNK_BYTES)
+                      if not chunk:
+                          break
+                      h.update(chunk)
+              actual_sha = h.hexdigest().lower()
+              if actual_sha != expected_sha256:
+                  return None
+              return actual_sz, actual_sha
 
           def stream_download():
               if os.path.exists(part_file):
@@ -632,20 +657,27 @@ jobs:
 
           downloaded_size = None
           downloaded_sha = None
-          last_err = None
-          for attempt in range(1, MAX_RETRIES + 1):
-              try:
-                  downloaded_size, downloaded_sha = stream_download()
-                  break
-              except TransientError as e:
-                  last_err = e
-                  print(f"Attempt {attempt}/{MAX_RETRIES} transient error: {e}")
-                  if attempt < MAX_RETRIES:
-                      time.sleep(attempt * 3)
-              except VerificationError:
-                  if os.path.exists(part_file):
-                      os.remove(part_file)
-                  raise
+          cached_pair = verify_existing_file(stage_file)
+          if cached_pair is not None:
+              downloaded_size, downloaded_sha = cached_pair
+              print(f"Reusing verified cached GGUF artifact at {stage_file}")
+          else:
+              if os.path.exists(stage_file):
+                  os.remove(stage_file)
+              last_err = None
+              for attempt in range(1, MAX_RETRIES + 1):
+                  try:
+                      downloaded_size, downloaded_sha = stream_download()
+                      break
+                  except TransientError as e:
+                      last_err = e
+                      print(f"Attempt {attempt}/{MAX_RETRIES} transient error: {e}")
+                      if attempt < MAX_RETRIES:
+                          time.sleep(attempt * 3)
+                  except VerificationError:
+                      if os.path.exists(part_file):
+                          os.remove(part_file)
+                      raise
 
           if downloaded_size is None:
               raise VerificationError(f"Download failed after {MAX_RETRIES} retries: {last_err}")
@@ -1154,6 +1186,7 @@ jobs:
             :app:atlasWarmDependencies \
             ${EXTRA_TASKS[@]+"${EXTRA_TASKS[@]}"} \
             -PenablePlayAssetDelivery=false \
+            -PatlasModelCacheDir="${HOME}/.cache/atlas/models" \
             -PatlasVersionName="${VERSION_NAME}" \
             -PatlasVersionCode="${VERSION_CODE}" \
             -Dorg.gradle.internal.http.connectionTimeout=60000 \
@@ -1165,25 +1198,18 @@ jobs:
             --no-configuration-cache \
             --console=plain
 
-      - name: Step 6a - Run unbundled & Stage D fallback unit tests (before GGUF asset staging)
+      - name: Step 6 - Automatically provision GGUF via Gradle and run full unit test suite
         env:
           TMP_WORK_DIR: ${{ runner.temp }}/atlas-release
+          ATLAS_MODEL_CACHE_DIR: ${{ env.HOME }}/.cache/atlas/models
           VERSION_NAME: ${{ steps.repo_check.outputs.version_name }}
           VERSION_CODE: ${{ steps.repo_check.outputs.version_code }}
         run: |
           set -euo pipefail
           python3 "$TMP_WORK_DIR/gradle_retry.py" --max-attempts 4 --base-delay 15 -- \
             ./gradlew :app:testDebugUnitTest \
-            --tests "com.example.AtlasNavigationAndProfileTest" \
-            --tests "com.example.DatabaseMigrationTest" \
-            --tests "com.example.ExampleUnitTest" \
-            --tests "com.example.MouseLogicUnitTest" \
-            --tests "com.example.Option1NetworkAndBackupTest" \
-            --tests "com.example.StageBLiveWebResearchTest" \
-            --tests "com.example.StageCLocalAiStabilizationTest" \
-            --tests "com.example.StageDHybridModelProvisioningTest" \
-            --tests "com.example.StageGCoreGovernanceTest" \
             -PenablePlayAssetDelivery=false \
+            -PatlasModelCacheDir="${ATLAS_MODEL_CACHE_DIR}" \
             -PatlasVersionName="${VERSION_NAME}" \
             -PatlasVersionCode="${VERSION_CODE}" \
             -Dorg.gradle.internal.http.connectionTimeout=60000 \
@@ -1196,67 +1222,11 @@ jobs:
             --continue \
             --console=plain
 
-      - name: Step 6b - Stage verified GGUF into APK assets and run bundled PostMigrationValidationTest
-        env:
-          TMP_WORK_DIR: ${{ runner.temp }}/atlas-release
-          STAGED_MODEL_PATH: ${{ steps.model_verify.outputs.staged_model_path }}
-          ASSET_PATH: ${{ steps.manifest_check.outputs.asset_path }}
-          EXPECTED_SIZE: ${{ steps.manifest_check.outputs.expected_size }}
-          EXPECTED_SHA256: ${{ steps.manifest_check.outputs.expected_sha256 }}
-          VERSION_NAME: ${{ steps.repo_check.outputs.version_name }}
-          VERSION_CODE: ${{ steps.repo_check.outputs.version_code }}
-        run: |
-          set -euo pipefail
-          DEST_PATH="app/src/main/assets/${ASSET_PATH}"
-          mkdir -p "$(dirname "$DEST_PATH")"
-          cp -f "$STAGED_MODEL_PATH" "$DEST_PATH"
-
-          python3 - << 'PYEOF'
-          import hashlib
-          import os
-          import sys
-
-          dest = os.path.join("app/src/main/assets", os.environ["ASSET_PATH"])
-          expected_size = int(os.environ["EXPECTED_SIZE"])
-          expected_sha = os.environ["EXPECTED_SHA256"].strip().lower()
-
-          actual_size = os.path.getsize(dest)
-          if actual_size != expected_size:
-              print(f"::error::Staged asset size {actual_size} != {expected_size}", file=sys.stderr)
-              sys.exit(1)
-
-          h = hashlib.sha256()
-          with open(dest, "rb") as f:
-              for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                  h.update(chunk)
-          actual_sha = h.hexdigest().lower()
-          if actual_sha != expected_sha:
-              print(f"::error::Staged asset SHA-256 {actual_sha} != {expected_sha}", file=sys.stderr)
-              sys.exit(1)
-
-          print(f"Verified staged APK asset at {dest}: {actual_size} bytes, SHA-256={actual_sha}")
-          PYEOF
-
-          python3 "$TMP_WORK_DIR/gradle_retry.py" --max-attempts 4 --base-delay 15 -- \
-            ./gradlew :app:testDebugUnitTest \
-            --tests "com.example.PostMigrationValidationTest" \
-            -PenablePlayAssetDelivery=false \
-            -PatlasVersionName="${VERSION_NAME}" \
-            -PatlasVersionCode="${VERSION_CODE}" \
-            -Dorg.gradle.internal.http.connectionTimeout=60000 \
-            -Dorg.gradle.internal.http.socketTimeout=120000 \
-            -Dorg.gradle.internal.repository.max.tentatives=5 \
-            -Dorg.gradle.internal.repository.initial.backoff=2000 \
-            --max-workers=2 \
-            --no-daemon \
-            --no-configuration-cache \
-            --continue \
-            --console=plain
-
-      - name: Step 7 - Build standalone APK (without Play Asset Delivery)
+      - name: Step 7 - Build standalone APK (Gradle auto-provisions & bundles GGUF without PAD)
         id: apk_build
         env:
           TMP_WORK_DIR: ${{ runner.temp }}/atlas-release
+          ATLAS_MODEL_CACHE_DIR: ${{ env.HOME }}/.cache/atlas/models
           GRADLE_TASK: ${{ steps.repo_check.outputs.gradle_task }}
           BUILD_VARIANT: ${{ steps.repo_check.outputs.build_variant }}
           VERSION_NAME: ${{ steps.repo_check.outputs.version_name }}
@@ -1269,6 +1239,7 @@ jobs:
           python3 "$TMP_WORK_DIR/gradle_retry.py" --max-attempts 4 --base-delay 15 -- \
             ./gradlew "${GRADLE_TASK}" \
             -PenablePlayAssetDelivery=false \
+            -PatlasModelCacheDir="${ATLAS_MODEL_CACHE_DIR}" \
             -PatlasVersionName="${VERSION_NAME}" \
             -PatlasVersionCode="${VERSION_CODE}" \
             -Dorg.gradle.internal.http.connectionTimeout=60000 \

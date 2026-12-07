@@ -7,6 +7,7 @@ import com.example.BuildConfig
  * generated from config/atlas-model-manifest.json at build time.
  */
 data class AtlasModelManifest(
+    val manifestVersion: Int = BuildConfig.ATLAS_MANIFEST_VERSION,
     val modelId: String = BuildConfig.ATLAS_MODEL_ID,
     val modelVersion: String = BuildConfig.ATLAS_MODEL_VERSION,
     val name: String = BuildConfig.ATLAS_MODEL_NAME,

@@ -82,6 +82,7 @@ fun SettingsScreen(
     onLoadCoreModel: () -> Unit = {},
     onUnloadCoreModel: () -> Unit = {},
     onReverifyCoreModel: () -> Unit = {},
+    onRecheckCoreModel: () -> Unit = {},
     onRefreshHardware: () -> Unit = {},
     onToggleAutoLoad: (Boolean) -> Unit = {},
     onToggleMasterInternet: (Boolean) -> Unit = {},
@@ -184,9 +185,10 @@ fun SettingsScreen(
                         ModelRuntimeStatus.LOADED_ACTIVE -> "NEURAL ACTIVE" to AccentGreen
                         ModelRuntimeStatus.ACTIVELY_GENERATING -> "GENERATING" to CyanPrimary
                         ModelRuntimeStatus.LOADING -> "LOADING" to AmberSecondary
-                        ModelRuntimeStatus.PROVISIONING -> "EXTRACTING" to AmberSecondary
-                        ModelRuntimeStatus.READY_STANDBY -> "STANDBY" to VioletTertiary
-                        ModelRuntimeStatus.UNAVAILABLE_DEGRADED -> "DEGRADED" to AmberSecondary
+                        ModelRuntimeStatus.VERIFYING -> "VERIFYING" to CyanPrimary
+                        ModelRuntimeStatus.PROVISIONING -> "PROVISIONING" to AmberSecondary
+                        ModelRuntimeStatus.READY_STANDBY -> "READY" to VioletTertiary
+                        ModelRuntimeStatus.UNAVAILABLE_DEGRADED -> "UNAVAILABLE" to AmberSecondary
                         ModelRuntimeStatus.ERROR -> "ERROR" to AccentRed
                     }
                     Box(
@@ -210,13 +212,16 @@ fun SettingsScreen(
                     label = "Inference Isolation",
                     value = "100% On-Device (Zero Cloud AI)"
                 )
+                val expectedMb = model.fileSizeBytes / (1024 * 1024)
                 val weightPackageLabel = when {
                     model.ggufVersion != null ->
                         "${model.provisionedBytes / (1024 * 1024)} MB • GGUF v${model.ggufVersion} (${model.tensorCount ?: 0} tensors)"
                     model.provisionedBytes > 0L ->
                         "${model.provisionedBytes / (1024 * 1024)} MB • Invalid GGUF Header"
+                    model.deliveryMethod != null ->
+                        "Bundled ($expectedMb MB GGUF • Pending Extract)"
                     else ->
-                        "Unavailable (Expected ${model.fileSizeBytes / (1024 * 1024)} MB GGUF)"
+                        "Unavailable (Expected $expectedMb MB GGUF)"
                 }
                 CoreTelemetryRow(
                     label = "Weight Package",
@@ -225,6 +230,30 @@ fun SettingsScreen(
                 CoreTelemetryRow(
                     label = "Delivery Source",
                     value = model.deliveryMethod?.label ?: "APK / PAD (Absent)"
+                )
+                val resolvedDiagnosticCategory = when (model.status) {
+                    ModelRuntimeStatus.PROVISIONING -> com.example.ai.runtime.ModelDiagnosticCategory.EXTRACTION_IN_PROGRESS
+                    ModelRuntimeStatus.VERIFYING -> com.example.ai.runtime.ModelDiagnosticCategory.VERIFICATION_IN_PROGRESS
+                    ModelRuntimeStatus.LOADED_ACTIVE,
+                    ModelRuntimeStatus.ACTIVELY_GENERATING -> com.example.ai.runtime.ModelDiagnosticCategory.NEURAL_ACTIVE
+                    ModelRuntimeStatus.LOADING -> com.example.ai.runtime.ModelDiagnosticCategory.READY_STANDBY_DISK
+                    else -> model.diagnosticCategory
+                }
+                CoreTelemetryRow(
+                    label = "Diagnostic State",
+                    value = resolvedDiagnosticCategory.label
+                )
+                CoreTelemetryRow(
+                    label = "App Build",
+                    value = "v${model.appVersionName} (vc${model.appVersionCode}) • ${model.buildCommitSha.take(7)}"
+                )
+                CoreTelemetryRow(
+                    label = "Model Manifest",
+                    value = "v${model.manifestVersion} • ${model.probedAssetPath}"
+                )
+                CoreTelemetryRow(
+                    label = "Asset Source",
+                    value = model.activeSourceImpl.ifBlank { "HybridModelAssetSource" }
                 )
                 CoreTelemetryRow(
                     label = "Verified Revision",
@@ -272,11 +301,21 @@ fun SettingsScreen(
                     )
                 }
 
+                model.discoveryDetail?.takeIf { it.isNotBlank() }?.let { trace ->
+                    Text(
+                        text = "Probe Trace: $trace",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 10.sp),
+                        color = TextMuted,
+                        modifier = Modifier.testTag("atlas_core_discovery_trace")
+                    )
+                }
+
                 model.lastError?.let { err ->
                     Text(
                         text = err,
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (model.status == ModelRuntimeStatus.ERROR) AccentRed else AmberSecondary
+                        color = if (model.status == ModelRuntimeStatus.ERROR) AccentRed else AmberSecondary,
+                        modifier = Modifier.testTag("atlas_core_diagnostic_error")
                     )
                 }
 
@@ -298,21 +337,38 @@ fun SettingsScreen(
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     OutlinedButton(
-                        onClick = onReverifyCoreModel,
-                        modifier = Modifier.weight(1f).testTag("reverify_core_button"),
+                        onClick = onRecheckCoreModel,
+                        modifier = Modifier.weight(0.95f).testTag("recheck_core_button"),
                         shape = RoundedCornerShape(8.dp)
                     ) {
-                        Icon(Icons.Default.Verified, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Verify", fontSize = 12.sp)
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text("Recheck", fontSize = 11.sp)
+                    }
+
+                    OutlinedButton(
+                        onClick = onReverifyCoreModel,
+                        modifier = Modifier.weight(0.95f).testTag("reverify_core_button"),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Icon(Icons.Default.Verified, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text("Verify", fontSize = 11.sp)
                     }
 
                     val isLoaded = model.status == ModelRuntimeStatus.LOADED_ACTIVE || model.status == ModelRuntimeStatus.ACTIVELY_GENERATING
-                    val isBusy = model.status == ModelRuntimeStatus.LOADING || model.status == ModelRuntimeStatus.PROVISIONING
+                    val isBusy = model.status == ModelRuntimeStatus.LOADING ||
+                        model.status == ModelRuntimeStatus.PROVISIONING ||
+                        model.status == ModelRuntimeStatus.VERIFYING
                     if (isBusy) {
+                        val busyLabel = when (model.status) {
+                            ModelRuntimeStatus.PROVISIONING -> "Provisioning..."
+                            ModelRuntimeStatus.VERIFYING -> "Verifying..."
+                            else -> "Loading..."
+                        }
                         Button(
                             onClick = {},
                             enabled = false,
@@ -321,7 +377,7 @@ fun SettingsScreen(
                         ) {
                             CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = CyanPrimary)
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Preparing...", fontSize = 12.sp)
+                            Text(busyLabel, fontSize = 12.sp)
                         }
                     } else if (isLoaded) {
                         Button(
@@ -712,13 +768,23 @@ private fun CoreTelemetryRow(label: String, value: String) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
+        verticalAlignment = Alignment.Top
     ) {
-        Text(text = label, style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = TextSecondary
+        )
+        Spacer(modifier = Modifier.width(12.dp))
         Text(
             text = value,
-            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium),
-            color = TextPrimary
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Medium
+            ),
+            color = TextPrimary,
+            textAlign = androidx.compose.ui.text.style.TextAlign.End,
+            modifier = Modifier.weight(1f, fill = false)
         )
     }
 }

@@ -1,4 +1,9 @@
 import groovy.json.JsonSlurper
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.MessageDigest
+import javax.inject.Inject
 
 plugins {
   alias(libs.plugins.android.application)
@@ -48,6 +53,18 @@ android {
     fun manifestLong(key: String): String = (atlasManifest[key] as Number).toLong().toString() + "L"
     fun manifestInt(key: String): String = (atlasManifest[key] as Number).toInt().toString()
 
+    buildConfigField("int", "ATLAS_MANIFEST_VERSION", manifestInt("manifestVersion"))
+    val buildCommitSha = providers.gradleProperty("atlasGitSha")
+      .orElse(providers.environmentVariable("GITHUB_SHA"))
+      .orElse("local-workspace")
+      .get()
+      .trim()
+      .ifEmpty { "local-workspace" }
+    buildConfigField(
+      "String",
+      "ATLAS_BUILD_COMMIT_SHA",
+      "\"" + buildCommitSha.take(40).replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+    )
     buildConfigField("String", "ATLAS_MODEL_ID", manifestStr("modelId"))
     buildConfigField("String", "ATLAS_MODEL_VERSION", manifestStr("modelVersion"))
     buildConfigField("String", "ATLAS_MODEL_NAME", manifestStr("name"))
@@ -141,6 +158,12 @@ android {
           test.systemProperty("robolectric.offline", "true")
           test.systemProperty("robolectric.dependency.dir", cachedSdkDir.absolutePath)
         }
+        val llamaLibPath = System.getProperty("net.ladenthin.llama.lib.path")
+          ?.takeIf { it.isNotBlank() }
+          ?: file("/tmp/atlas-smoke/native").takeIf { File(it, "libjllama.so").exists() }?.absolutePath
+        if (llamaLibPath != null) {
+          test.systemProperty("net.ladenthin.llama.lib.path", llamaLibPath)
+        }
       }
     }
   }
@@ -194,3 +217,187 @@ dependencies {
 ksp {
   arg("room.schemaLocation", "$projectDir/schemas")
 }
+
+abstract class ProvisionSmolLm2ModelAssetTask : DefaultTask() {
+  @get:InputFile
+  abstract val manifestFile: RegularFileProperty
+
+  @get:InputFile
+  abstract val scriptFile: RegularFileProperty
+
+  @get:Input
+  abstract val repoRootPath: Property<String>
+
+  @get:Input
+  abstract val cacheDirPath: Property<String>
+
+  @get:Input
+  abstract val stageTarget: Property<String>
+
+  @get:Input
+  abstract val expectedSizeBytes: Property<Long>
+
+  @get:Input
+  abstract val expectedSha256: Property<String>
+
+  @get:Input
+  abstract val expectedGgufVersion: Property<Int>
+
+  @get:Input
+  abstract val oppositeStagedPath: Property<String>
+
+  @get:OutputFile
+  abstract val stagedOutputFile: RegularFileProperty
+
+  @get:Inject
+  abstract val execOperations: ExecOperations
+
+  @TaskAction
+  fun provisionAndVerify() {
+    val script = scriptFile.get().asFile
+    if (!script.exists()) {
+      throw GradleException("Missing ATLAS model provisioning script: ${script.absolutePath}")
+    }
+    val oppositeFile = File(oppositeStagedPath.get())
+    if (oppositeFile.exists()) {
+      oppositeFile.delete()
+    }
+    val pythonBin = listOf("python3", "python").firstOrNull { candidate ->
+      runCatching {
+        execOperations.exec {
+          commandLine(candidate, "--version")
+          standardOutput = ByteArrayOutputStream()
+          errorOutput = ByteArrayOutputStream()
+          isIgnoreExitValue = true
+        }.exitValue == 0
+      }.getOrDefault(false)
+    } ?: throw GradleException("python3 or python is required to provision and verify ATLAS SmolLM2 GGUF assets.")
+
+    val stageFlag = if (stageTarget.get() == "pad") "--stage-pad" else "--stage-assets"
+    val execRes = execOperations.exec {
+      commandLine(
+        pythonBin,
+        script.absolutePath,
+        "--repo-root", repoRootPath.get(),
+        "--cache-dir", cacheDirPath.get(),
+        "--extra-cache-dir", "/tmp/atlas-smoke",
+        stageFlag
+      )
+      isIgnoreExitValue = true
+    }
+    if (execRes.exitValue != 0) {
+      throw GradleException(
+        "ATLAS SmolLM2 GGUF provisioning/verification failed (exit=${execRes.exitValue}). " +
+          "Refusing to build an incomplete APK."
+      )
+    }
+
+    val outFile = stagedOutputFile.get().asFile
+    val expSize = expectedSizeBytes.get()
+    if (!outFile.exists() || !outFile.isFile || outFile.length() != expSize) {
+      outFile.delete()
+      throw GradleException(
+        "Staged GGUF missing or size mismatch at ${outFile.absolutePath}: " +
+          "actual=${if (outFile.exists()) outFile.length() else -1L} != expected=$expSize"
+      )
+    }
+
+    val headerBytes = ByteArray(24)
+    outFile.inputStream().use { input ->
+      var offset = 0
+      while (offset < headerBytes.size) {
+        val n = input.read(headerBytes, offset, headerBytes.size - offset)
+        if (n <= 0) break
+        offset += n
+      }
+      if (offset < 24) {
+        outFile.delete()
+        throw GradleException("Truncated GGUF header ($offset bytes) at ${outFile.absolutePath}")
+      }
+    }
+    val buf = ByteBuffer.wrap(headerBytes).order(ByteOrder.LITTLE_ENDIAN)
+    val magic = ByteArray(4)
+    buf.get(magic)
+    val version = buf.int
+    val tensorCount = buf.long
+    if (String(magic, Charsets.US_ASCII) != "GGUF" || version != expectedGgufVersion.get() || tensorCount <= 0L) {
+      outFile.delete()
+      throw GradleException(
+        "Invalid GGUF header at ${outFile.absolutePath}: magic=${String(magic, Charsets.US_ASCII)}, " +
+          "version=$version (expected=${expectedGgufVersion.get()}), tensors=$tensorCount"
+      )
+    }
+
+    val actualSha = outFile.inputStream().use { input ->
+      val digest = MessageDigest.getInstance("SHA-256")
+      val buffer = ByteArray(1024 * 1024)
+      var read: Int
+      while (input.read(buffer).also { read = it } != -1) {
+        digest.update(buffer, 0, read)
+      }
+      digest.digest().joinToString("") { "%02x".format(it) }
+    }
+    if (!actualSha.equals(expectedSha256.get(), ignoreCase = true)) {
+      outFile.delete()
+      throw GradleException(
+        "Staged GGUF SHA-256 mismatch at ${outFile.absolutePath}: got $actualSha != expected ${expectedSha256.get()}"
+      )
+    }
+  }
+}
+
+val atlasManifestFileForProvision = rootProject.file("config/atlas-model-manifest.json")
+@Suppress("UNCHECKED_CAST")
+val atlasManifestForProvision = JsonSlurper().parse(atlasManifestFileForProvision) as Map<String, Any?>
+val usePadDelivery = providers.gradleProperty("enablePlayAssetDelivery")
+  .map { it.equals("true", ignoreCase = true) }
+  .orElse(false)
+  .get()
+val atlasAssetRelPath = atlasManifestForProvision["assetPath"].toString()
+val atlasPadPackName = atlasManifestForProvision["playAssetPackName"].toString()
+val atlasExpectedSizeBytes = (atlasManifestForProvision["fileSizeBytes"] as Number).toLong()
+val atlasExpectedSha256 = atlasManifestForProvision["sha256"].toString()
+val atlasExpectedGgufVer = (atlasManifestForProvision["ggufVersion"] as Number).toInt()
+val atlasDefaultCacheDir = File(System.getProperty("user.home"), ".cache/atlas/models").absolutePath
+val atlasModelCacheDir = providers.gradleProperty("atlasModelCacheDir")
+  .map { it.trim() }
+  .filter { it.isNotEmpty() }
+  .orElse(atlasDefaultCacheDir)
+val apkStagedModelFile = layout.projectDirectory.file("src/main/assets/$atlasAssetRelPath").asFile
+val padStagedModelFile = rootProject.file("$atlasPadPackName/src/main/assets/$atlasAssetRelPath")
+
+val provisionSmolLm2ModelAsset = tasks.register<ProvisionSmolLm2ModelAssetTask>("provisionSmolLm2ModelAsset") {
+  group = "atlas"
+  description = "Provisions, SHA-256 verifies, and stages the pinned SmolLM2 360M GGUF asset before APK packaging."
+  manifestFile.set(atlasManifestFileForProvision)
+  scriptFile.set(rootProject.file("scripts/provision_smollm2_model.py"))
+  repoRootPath.set(rootProject.projectDir.absolutePath)
+  cacheDirPath.set(atlasModelCacheDir)
+  stageTarget.set(if (usePadDelivery) "pad" else "apk")
+  expectedSizeBytes.set(atlasExpectedSizeBytes)
+  expectedSha256.set(atlasExpectedSha256)
+  expectedGgufVersion.set(atlasExpectedGgufVer)
+  oppositeStagedPath.set(
+    if (usePadDelivery) apkStagedModelFile.absolutePath else padStagedModelFile.absolutePath
+  )
+  stagedOutputFile.set(
+    if (usePadDelivery) padStagedModelFile else apkStagedModelFile
+  )
+}
+
+tasks.configureEach {
+  if (
+    name == "generateDebugAssets" ||
+    name == "generateReleaseAssets" ||
+    name == "mergeDebugAssets" ||
+    name == "mergeReleaseAssets" ||
+    name == "packageDebug" ||
+    name == "packageRelease" ||
+    name == "packageDebugBundle" ||
+    name == "packageReleaseBundle" ||
+    (usePadDelivery && name == "preBuild")
+  ) {
+    dependsOn(provisionSmolLm2ModelAsset)
+  }
+}
+

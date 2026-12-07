@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -7,19 +8,22 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.PublicOff
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -38,10 +42,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.R
 import com.example.ai.runtime.ModelRuntimeStatus
 import com.example.security.InternetMode
 import com.example.ui.MouseScreen
@@ -49,14 +57,15 @@ import com.example.ui.MouseUiState
 import com.example.ui.theme.AccentGreen
 import com.example.ui.theme.AccentRed
 import com.example.ui.theme.AmberSecondary
+import com.example.ui.theme.BackgroundDark
 import com.example.ui.theme.BorderSubtle
 import com.example.ui.theme.CyanPrimary
 import com.example.ui.theme.CyanPrimaryContainer
 import com.example.ui.theme.SurfaceContainerDark
 import com.example.ui.theme.SurfaceDark
+import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
-import com.example.ui.theme.VioletTertiary
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -65,6 +74,7 @@ fun MouseAppBar(
     showMenuButton: Boolean = true,
     onMenuClick: () -> Unit,
     onLogoClick: () -> Unit = {},
+    onSettingsClick: () -> Unit = {},
     onToggleInternet: (Boolean) -> Unit,
     onSelectInternetMode: (InternetMode) -> Unit = { mode ->
         onToggleInternet(mode == InternetMode.AUTOMATIC)
@@ -73,149 +83,201 @@ fun MouseAppBar(
 ) {
     var showModeDialog by remember { mutableStateOf(false) }
 
-    val coreLabel = when (uiState.builtInModel.status) {
-        ModelRuntimeStatus.LOADED_ACTIVE, ModelRuntimeStatus.ACTIVELY_GENERATING -> "ATLAS Core Neural"
-        ModelRuntimeStatus.LOADING, ModelRuntimeStatus.PROVISIONING -> "ATLAS Core Initializing"
-        else -> "ATLAS Core Local"
+    val (runtimeLabel, runtimeDotColor) = when (uiState.builtInModel.status) {
+        ModelRuntimeStatus.LOADED_ACTIVE -> "Neural" to AccentGreen
+        ModelRuntimeStatus.ACTIVELY_GENERATING -> "Active" to CyanPrimary
+        ModelRuntimeStatus.LOADING, ModelRuntimeStatus.PROVISIONING -> "Loading" to AmberSecondary
+        ModelRuntimeStatus.VERIFYING -> "Verifying" to CyanPrimary
+        ModelRuntimeStatus.ERROR -> "Error" to AccentRed
+        ModelRuntimeStatus.READY_STANDBY -> "Ready" to CyanPrimary
+        ModelRuntimeStatus.UNAVAILABLE_DEGRADED -> "Local" to AmberSecondary
     }
 
-    val screenSubtitle = when (uiState.currentScreen) {
-        MouseScreen.CHAT -> "$coreLabel • ${uiState.interactionMode.label}"
-        MouseScreen.PERSONAL_PROFILE -> "Personal Knowledge Profile (Read-Only)"
-        MouseScreen.MEMORY -> "Personal Memory Vault"
+    val secondaryScreenTitle = when (uiState.currentScreen) {
+        MouseScreen.CHAT -> null
+        MouseScreen.PERSONAL_PROFILE -> "Profile"
+        MouseScreen.MEMORY -> "Memory Vault"
         MouseScreen.KNOWLEDGE -> "Knowledge Base"
-        MouseScreen.RESEARCH -> "ASK-Gated Research Lab"
-        MouseScreen.CONNECTIONS -> "Connections & Tool Registry"
-        MouseScreen.DEVICE_CONTROL -> "Device Control & Targets"
+        MouseScreen.RESEARCH -> "Research Lab"
+        MouseScreen.CONNECTIONS -> "Connections"
+        MouseScreen.DEVICE_CONTROL -> "Device Control"
         MouseScreen.FILES_ATTACHMENTS -> "Files & Attachments"
-        MouseScreen.AUTONOMY -> "Device Actions & Autonomy"
-        MouseScreen.CORE_GOVERNANCE -> "Hard Core & Soft Core Governance"
-        MouseScreen.ACTIVITY_LOGS -> "Activity & Execution Logs"
+        MouseScreen.AUTONOMY -> "Autonomy"
+        MouseScreen.CORE_GOVERNANCE -> "Core Governance"
+        MouseScreen.ACTIVITY_LOGS -> "Activity Logs"
         MouseScreen.BACKUP_RESTORE -> "Backup & Restore"
-        MouseScreen.SETTINGS -> "Settings & ATLAS Core"
+        MouseScreen.SETTINGS -> "Settings"
         MouseScreen.ABOUT -> "About ATLAS"
     }
 
     val netMode = uiState.permissionState.internetMode
     val (modeBadgeLabel, modeBadgeColor, modeIcon) = when (netMode) {
-        InternetMode.ASK -> Triple("NET ASK", CyanPrimary, Icons.Default.Shield)
-        InternetMode.AUTOMATIC -> Triple("NET AUTO", AccentGreen, Icons.Default.Public)
-        InternetMode.OFFLINE_ONLY -> Triple("NET OFF", AmberSecondary, Icons.Default.PublicOff)
+        InternetMode.ASK -> Triple("ASK", CyanPrimary, Icons.Default.Shield)
+        InternetMode.AUTOMATIC -> Triple("AUTO", AccentGreen, Icons.Default.Public)
+        InternetMode.OFFLINE_ONLY -> Triple("OFF", AmberSecondary, Icons.Default.PublicOff)
     }
 
-    TopAppBar(
-        modifier = modifier.testTag("mouse_app_bar"),
-        title = {
-            Column(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable { onLogoClick() }
-                    .padding(horizontal = 4.dp, vertical = 2.dp)
-                    .testTag("appbar_atlas_logo_profile")
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "ATLAS",
-                        style = MaterialTheme.typography.titleMedium.copy(
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace,
-                            letterSpacing = 2.sp
-                        ),
-                        color = CyanPrimary
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Icon(
-                        imageVector = Icons.Default.AccountCircle,
-                        contentDescription = "Open Personal Knowledge Profile",
-                        tint = VioletTertiary,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Box(
+    Column(modifier = modifier.fillMaxWidth().background(BackgroundDark)) {
+        TopAppBar(
+            modifier = Modifier.testTag("mouse_app_bar"),
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Column(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(BorderSubtle)
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { onLogoClick() }
+                            .padding(horizontal = 4.dp, vertical = 4.dp)
+                            .testTag("appbar_atlas_logo_profile"),
+                        verticalArrangement = Arrangement.Center
                     ) {
                         Text(
-                            text = "LOCAL AI",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                            color = CyanPrimary
+                            text = "ATLAS",
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                letterSpacing = 1.8.sp
+                            ),
+                            color = TextPrimary,
+                            maxLines = 1
+                        )
+                        if (secondaryScreenTitle != null) {
+                            Text(
+                                text = secondaryScreenTitle,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Surface(
+                        modifier = Modifier.testTag("header_runtime_status_pill"),
+                        color = SurfaceContainerDark,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(0.75.dp, BorderSubtle)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(runtimeDotColor)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = runtimeLabel,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Medium
+                                ),
+                                color = TextSecondary,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            },
+            navigationIcon = {
+                if (showMenuButton) {
+                    IconButton(
+                        onClick = onMenuClick,
+                        modifier = Modifier.testTag("drawer_menu_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Menu,
+                            contentDescription = stringResource(R.string.header_open_menu_desc),
+                            tint = TextSecondary
                         )
                     }
                 }
-                Text(
-                    text = screenSubtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TextSecondary
-                )
-            }
-        },
-        navigationIcon = {
-            if (showMenuButton) {
-                IconButton(
-                    onClick = onMenuClick,
-                    modifier = Modifier.testTag("drawer_menu_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Menu,
-                        contentDescription = "Open Navigation Menu",
-                        tint = TextPrimary
-                    )
+            },
+            actions = {
+                if (uiState.coreGovernance.emergencyStop.isEngaged) {
+                    Surface(
+                        modifier = Modifier
+                            .padding(end = 4.dp)
+                            .testTag("appbar_estop_badge"),
+                        color = AccentRed.copy(alpha = 0.16f),
+                        border = BorderStroke(0.75.dp, AccentRed),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(
+                            text = "ESTOP",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.sp
+                            ),
+                            color = AccentRed,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                        )
+                    }
                 }
-            }
-        },
-        actions = {
-            if (uiState.coreGovernance.emergencyStop.isEngaged) {
-                Surface(
+
+                Box(
                     modifier = Modifier
-                        .padding(end = 6.dp)
-                        .testTag("appbar_estop_badge"),
-                    color = AccentRed.copy(alpha = 0.2f),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, AccentRed),
-                    shape = RoundedCornerShape(16.dp)
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable { showModeDialog = true }
+                        .padding(horizontal = 4.dp)
+                        .semantics(mergeDescendants = true) {}
+                        .testTag("internet_quick_toggle"),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = "ESTOP",
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                        color = AccentRed,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
-                    )
+                    Surface(
+                        color = modeBadgeColor.copy(alpha = 0.10f),
+                        border = BorderStroke(0.75.dp, modeBadgeColor.copy(alpha = 0.55f)),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = modeIcon,
+                                contentDescription = "Network Policy Mode",
+                                tint = modeBadgeColor,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = modeBadgeLabel,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 10.sp
+                                ),
+                                color = modeBadgeColor
+                            )
+                        }
+                    }
                 }
-            }
-            Surface(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(20.dp))
-                    .clickable { showModeDialog = true }
-                    .testTag("internet_quick_toggle"),
-                color = modeBadgeColor.copy(alpha = 0.15f),
-                border = androidx.compose.foundation.BorderStroke(1.dp, modeBadgeColor)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+
+                IconButton(
+                    onClick = onSettingsClick,
+                    modifier = Modifier.testTag("header_settings_button")
                 ) {
                     Icon(
-                        imageVector = modeIcon,
-                        contentDescription = "Network Policy Mode",
-                        tint = modeBadgeColor,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = modeBadgeLabel,
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                        color = modeBadgeColor
+                        imageVector = Icons.Default.Settings,
+                        contentDescription = stringResource(R.string.header_open_settings_desc),
+                        tint = if (uiState.currentScreen == MouseScreen.SETTINGS) CyanPrimary else TextSecondary,
+                        modifier = Modifier.size(20.dp)
                     )
                 }
-            }
-            Spacer(modifier = Modifier.width(8.dp))
-        },
-        colors = TopAppBarDefaults.topAppBarColors(
-            containerColor = SurfaceDark,
-            titleContentColor = TextPrimary
+            },
+            colors = TopAppBarDefaults.topAppBarColors(
+                containerColor = BackgroundDark,
+                titleContentColor = TextPrimary
+            )
         )
-    )
+        HorizontalDivider(thickness = 0.5.dp, color = BorderSubtle)
+    }
 
     if (showModeDialog) {
         AlertDialog(
@@ -250,7 +312,7 @@ fun MouseAppBar(
                                 }
                                 .testTag("quick_internet_mode_${mode.name}"),
                             color = if (selected) CyanPrimaryContainer else SurfaceContainerDark,
-                            border = androidx.compose.foundation.BorderStroke(1.dp, if (selected) CyanPrimary else BorderSubtle)
+                            border = BorderStroke(1.dp, if (selected) CyanPrimary else BorderSubtle)
                         ) {
                             Row(
                                 modifier = Modifier.padding(10.dp),

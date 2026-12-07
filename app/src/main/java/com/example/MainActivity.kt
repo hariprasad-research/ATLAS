@@ -5,11 +5,15 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.PermanentNavigationDrawer
 import androidx.compose.material3.Scaffold
@@ -23,6 +27,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.security.InternetMode
@@ -49,6 +55,7 @@ import com.example.ui.screens.MemoryScreen
 import com.example.ui.screens.PersonalProfileScreen
 import com.example.ui.screens.ResearchScreen
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.theme.DrawerScrimDark
 import com.example.ui.theme.MouseTheme
 import kotlinx.coroutines.launch
 
@@ -71,6 +78,8 @@ fun MouseMainApp(viewModel: MouseViewModel) {
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val coroutineScope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
 
     LaunchedEffect(uiState.toastMessage) {
         uiState.toastMessage?.let { msg ->
@@ -81,13 +90,22 @@ fun MouseMainApp(viewModel: MouseViewModel) {
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isWideScreen = maxWidth >= 840.dp
+        val isDrawerOpenOrOpening = !isWideScreen &&
+            (drawerState.isOpen || drawerState.targetValue == DrawerValue.Open)
 
-        BackHandler(enabled = !isWideScreen && drawerState.isOpen) {
-            coroutineScope.launch { drawerState.close() }
+        LaunchedEffect(isDrawerOpenOrOpening) {
+            if (isDrawerOpenOrOpening) {
+                focusManager.clearFocus(force = true)
+                keyboardController?.hide()
+            }
         }
 
-        BackHandler(enabled = (isWideScreen || !drawerState.isOpen) && uiState.currentScreen != MouseScreen.CHAT) {
+        BackHandler(enabled = !isDrawerOpenOrOpening && uiState.currentScreen != MouseScreen.CHAT) {
             viewModel.navigateTo(MouseScreen.CHAT)
+        }
+
+        BackHandler(enabled = isDrawerOpenOrOpening) {
+            coroutineScope.launch { drawerState.close() }
         }
 
         val scaffoldContent: @Composable () -> Unit = {
@@ -98,12 +116,19 @@ fun MouseMainApp(viewModel: MouseViewModel) {
                         uiState = uiState,
                         showMenuButton = !isWideScreen,
                         onMenuClick = {
-                            coroutineScope.launch {
-                                if (drawerState.isClosed) drawerState.open() else drawerState.close()
+                            if (drawerState.isClosed) {
+                                focusManager.clearFocus(force = true)
+                                keyboardController?.hide()
+                                coroutineScope.launch { drawerState.open() }
+                            } else {
+                                coroutineScope.launch { drawerState.close() }
                             }
                         },
                         onLogoClick = {
                             viewModel.navigateTo(MouseScreen.PERSONAL_PROFILE)
+                        },
+                        onSettingsClick = {
+                            viewModel.navigateTo(MouseScreen.SETTINGS)
                         },
                         onToggleInternet = { enabled ->
                             viewModel.toggleMasterInternetPermission(enabled)
@@ -113,10 +138,25 @@ fun MouseMainApp(viewModel: MouseViewModel) {
                         }
                     )
                 },
-                snackbarHost = { SnackbarHost(snackbarHostState) }
+                snackbarHost = {
+                    SnackbarHost(
+                        hostState = snackbarHostState,
+                        modifier = Modifier.imePadding()
+                    )
+                }
             ) { innerPadding ->
-                Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-                    AtlasScreenHost(uiState = uiState, viewModel = viewModel)
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(MaterialTheme.colorScheme.background)
+                        .padding(innerPadding)
+                        .consumeWindowInsets(innerPadding)
+                ) {
+                    AtlasScreenHost(
+                        uiState = uiState,
+                        viewModel = viewModel,
+                        isChatInputLocked = isDrawerOpenOrOpening
+                    )
 
                     uiState.pendingNetworkRequest?.let { pendingNet ->
                         NetworkApprovalDialog(
@@ -169,6 +209,8 @@ fun MouseMainApp(viewModel: MouseViewModel) {
         } else {
             ModalNavigationDrawer(
                 drawerState = drawerState,
+                gesturesEnabled = true,
+                scrimColor = DrawerScrimDark,
                 drawerContent = {
                     MouseDrawer(
                         uiState = uiState,
@@ -190,7 +232,8 @@ fun MouseMainApp(viewModel: MouseViewModel) {
 @Composable
 private fun AtlasScreenHost(
     uiState: MouseUiState,
-    viewModel: MouseViewModel
+    viewModel: MouseViewModel,
+    isChatInputLocked: Boolean = false
 ) {
     when (uiState.currentScreen) {
         MouseScreen.CHAT -> {
@@ -207,7 +250,9 @@ private fun AtlasScreenHost(
                 onConfirmProfileProposal = { viewModel.confirmProfileProposal() },
                 onDismissProfileProposal = { viewModel.dismissProfileProposal() },
                 onToggleLiveWebResearch = { viewModel.setLiveWebResearchEnabled(it) },
-                onCancelResearch = { viewModel.cancelActiveResearch() }
+                onCancelResearch = { viewModel.cancelActiveResearch() },
+                onOpenCoreSettings = { viewModel.navigateTo(MouseScreen.SETTINGS) },
+                isInputLocked = isChatInputLocked
             )
         }
         MouseScreen.PERSONAL_PROFILE -> {
@@ -338,6 +383,7 @@ private fun AtlasScreenHost(
                 onLoadCoreModel = { viewModel.loadBuiltInCoreModel() },
                 onUnloadCoreModel = { viewModel.unloadBuiltInCoreModel() },
                 onReverifyCoreModel = { viewModel.reverifyBuiltInCoreModel() },
+                onRecheckCoreModel = { viewModel.recheckBuiltInCoreModel() },
                 onRefreshHardware = { viewModel.refreshHardwareAndTelemetry() },
                 onToggleAutoLoad = { enabled -> viewModel.toggleAutoLoadCoreModel(enabled) },
                 onToggleMasterInternet = { enabled -> viewModel.toggleMasterInternetPermission(enabled) },

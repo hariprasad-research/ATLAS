@@ -22,10 +22,15 @@ import com.example.ai.runtime.LocalGgufRuntime
 import com.example.ai.runtime.LocalModelManager
 import com.example.ai.runtime.ManagedModel
 import com.example.ai.runtime.ModelRuntimeStatus
+import com.example.ai.skills.AtlasSkill
+import com.example.ai.skills.AtlasSkillRegistry
+import com.example.ai.skills.SkillActivationCondition
+import com.example.ai.skills.SkillActivationContext
 import com.example.data.local.AppDatabase
 import com.example.data.local.entities.ConversationEntity
 import com.example.data.local.entities.KnowledgeEntity
 import com.example.data.local.entities.MemoryEntity
+import com.example.data.local.entities.MessageEntity
 import com.example.security.AutonomyController
 import com.example.security.CoreGovernanceController
 import com.example.security.CoreGovernanceSnapshot
@@ -104,8 +109,12 @@ class StageCLocalAiStabilizationTest {
 
     @Test
     fun `missing weights report UNAVAILABLE_DEGRADED and LocalInferenceProvider reports unavailable neural runtime`() = runBlocking {
-        val manager = LocalModelManager(context)
-        assertFalse("No GGUF weights should exist in current project assets", manager.assetExists())
+        val absentManifest = com.example.ai.runtime.AtlasModelManifest.canonical.copy(
+            assetPath = "models/missing_unbundled_test.gguf",
+            playAssetPackName = "missing_pad_pack"
+        )
+        val manager = LocalModelManager(context = context, manifest = absentManifest)
+        assertFalse("No GGUF weights should exist for absent test asset path", manager.assetExists())
         assertFalse("No loadable model source should be reported", manager.hasLoadableModelSource())
         assertEquals(ModelRuntimeStatus.UNAVAILABLE_DEGRADED, manager.builtInModelState.value.status)
 
@@ -138,7 +147,11 @@ class StageCLocalAiStabilizationTest {
     fun `corrupt header or truncated gguf on disk fails integrity verification and blocks load`() = runBlocking {
         ShadowStatFs.registerStats(Environment.getDataDirectory(), 4096, 200_000, 200_000)
 
-        val manager = LocalModelManager(context)
+        val isolatedManifest = com.example.ai.runtime.AtlasModelManifest.canonical.copy(
+            assetPath = "models/corrupt_disk_only_test.gguf",
+            playAssetPackName = "missing_pad_pack"
+        )
+        val manager = LocalModelManager(context = context, manifest = isolatedManifest)
         val modelFile = manager.getBuiltInModelFile()
         modelFile.parentFile?.mkdirs()
         modelFile.writeText("CORRUPT_NON_GGUF_PAYLOAD")
@@ -349,7 +362,7 @@ class StageCLocalAiStabilizationTest {
         composeRule.waitForIdle()
 
         composeRule.onNodeWithTag("atlas_core_status_badge").assertIsDisplayed()
-        composeRule.onNodeWithText("DEGRADED").assertIsDisplayed()
+        composeRule.onNodeWithText("UNAVAILABLE").assertIsDisplayed()
         composeRule.onNodeWithText("Unavailable (Expected 258 MB GGUF)").assertIsDisplayed()
         composeRule.onNodeWithText("258 MB • GGUF v3").assertDoesNotExist()
         composeRule.onNodeWithText("ctx 2048 • max 256 tok • temp 0.7").assertIsDisplayed()
@@ -381,5 +394,134 @@ class StageCLocalAiStabilizationTest {
 
         composeRule.onNodeWithTag("chat_mode_status_banner")
             .assert(hasText("Core: Degraded (Knowledge Only)", substring = true))
+    }
+
+    @Test
+    fun `skill registry separates directives cleanly, activates conditionally, and prevents prompt bloat`() {
+        val registry = AtlasSkillRegistry.default()
+
+        val greetingSkills = registry.selectActiveSkills(
+            SkillActivationContext(userQuery = "Hi ATLAS.", interactionMode = "SEARCH")
+        )
+        assertEquals(listOf(AtlasSkillRegistry.GENERAL_CONVERSATION_SKILL_ID), greetingSkills.map { it.id })
+
+        val explainSkills = registry.selectActiveSkills(
+            SkillActivationContext(userQuery = "Explain the basic working principle of a BLDC motor.", interactionMode = "SEARCH")
+        )
+        assertEquals(
+            listOf(
+                AtlasSkillRegistry.GENERAL_CONVERSATION_SKILL_ID,
+                AtlasSkillRegistry.SIMPLIFY_AND_EXPLAIN_SKILL_ID
+            ),
+            explainSkills.map { it.id }
+        )
+
+        val directiveText = registry.formatSkillDirectives(explainSkills)
+        assertTrue(directiveText.length <= AtlasSkillRegistry.DEFAULT_MAX_SKILL_CHARS)
+        assertTrue(directiveText.contains("Answer clearly"))
+
+        val oversizedRegistry = AtlasSkillRegistry(
+            skills = listOf(
+                AtlasSkill(
+                    id = "bloated_skill",
+                    name = "Bloated",
+                    description = "Bloat check",
+                    systemInstructions = "A".repeat(2000),
+                    activationCondition = SkillActivationCondition.Always
+                )
+            )
+        )
+        val bounded = oversizedRegistry.formatSkillDirectives(
+            oversizedRegistry.selectActiveSkills(SkillActivationContext("hello")),
+            maxTotalChars = 300
+        )
+        assertEquals(300, bounded.length)
+    }
+
+    @Test
+    fun `local inference provider forwards skill instructions and multi-turn history into bounded ChatML`() = runBlocking {
+        db.memoryDao().insertMemory(MemoryEntity(category = "NOTE", key = "motor_note", content = "Brushless test bench", importance = 4))
+        db.knowledgeDao().insertKnowledge(KnowledgeEntity(title = "BLDC Bench", category = "LAB", content = "Uses 24V supply."))
+
+        val provider = LocalInferenceProvider(
+            context = context,
+            memoryDao = db.memoryDao(),
+            knowledgeDao = db.knowledgeDao(),
+            researchDao = db.researchDao(),
+            skillRegistry = AtlasSkillRegistry.default()
+        )
+        val activeSkills = provider.skillRegistry.selectActiveSkills(
+            SkillActivationContext(
+                userQuery = "Explain that in simpler words.",
+                interactionMode = "SEARCH",
+                hasMemories = true,
+                hasKnowledge = true
+            )
+        )
+        val memories = db.memoryDao().searchMemories("Bench")
+        val knowledge = db.knowledgeDao().searchKnowledge("BLDC")
+
+        val directive = provider.buildSystemDirective(
+            activeSkills = activeSkills,
+            memories = memories,
+            knowledge = knowledge,
+            extraContext = "Active ATLAS Interaction Mode: Search"
+        )
+        assertTrue(directive.contains("ATLAS (Autonomous Thinking, Learning and Adaptive System)"))
+        assertTrue(directive.contains("plain language"))
+        assertTrue(directive.contains("Active ATLAS Interaction Mode: Search"))
+
+        val prompt = provider.formatChatMlPrompt(
+            systemDirective = directive,
+            messages = listOf(
+                ChatMessage("user", "Explain the basic working principle of a BLDC motor."),
+                ChatMessage("assistant", "A BLDC motor uses electronic commutation."),
+                ChatMessage("user", "Explain that in simpler words.")
+            )
+        )
+        val firstTurnIdx = prompt.indexOf("working principle of a BLDC motor")
+        val assistantIdx = prompt.indexOf("electronic commutation")
+        val followUpIdx = prompt.indexOf("Explain that in simpler words.")
+        assertTrue(firstTurnIdx in 1 until assistantIdx)
+        assertTrue(assistantIdx < followUpIdx)
+        assertTrue(prompt.endsWith("<|im_start|>assistant\n"))
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp")
+    fun `genuine neural chat message shows On-Device Neural Inference without fabricated confidence`() {
+        val neuralMsg = MessageEntity(
+            id = "neural_1",
+            conversationId = "c_neural",
+            role = "assistant",
+            content = "Hello. How can I assist you today?",
+            providerUsed = "ATLAS Core AI (Local Neural Engine)",
+            confidence = 1.0f,
+            timestamp = 200L
+        )
+        composeRule.setContent {
+            MouseTheme {
+                ChatScreen(
+                    uiState = MouseUiState(
+                        activeConversationId = "c_neural",
+                        builtInModel = ManagedModel(status = ModelRuntimeStatus.LOADED_ACTIVE),
+                        messages = listOf(neuralMsg)
+                    ),
+                    onSelectInteractionMode = {},
+                    onInputChange = {},
+                    onSendMessage = {},
+                    onAttachUri = {},
+                    onStartVoice = {},
+                    onStopVoice = {},
+                    onSpeakText = {},
+                    onConfirmProfileProposal = {},
+                    onDismissProfileProposal = {}
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("On-Device Neural Inference").assertIsDisplayed()
+        composeRule.onNodeWithText("Confidence 98%").assertDoesNotExist()
+        composeRule.onNodeWithText("Confidence 100%").assertDoesNotExist()
     }
 }

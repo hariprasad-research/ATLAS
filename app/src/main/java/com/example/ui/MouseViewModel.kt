@@ -108,9 +108,9 @@ class MouseViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(autoLoadCoreModel = autoLoadPref) }
 
             // Auto-provision and load built-in ATLAS Core GGUF model on real devices/emulators
-            if (autoLoadPref && !Build.FINGERPRINT.equals("robolectric", ignoreCase = true)) {
+            if (!Build.FINGERPRINT.equals("robolectric", ignoreCase = true)) {
                 val modelManager = mouseEngine.localProvider.modelManager
-                if (modelManager.hasLoadableModelSource() && modelManager.runtime.isNativeAbiSupported()) {
+                if (autoLoadPref && modelManager.hasLoadableModelSource() && modelManager.runtime.isNativeAbiSupported()) {
                     val (compatOk, _) = modelManager.checkHardwareCompatibility()
                     val (_, _, preferredCtx) = readAiModelInferenceConfig()
                     if (compatOk) {
@@ -118,6 +118,8 @@ class MouseViewModel(application: Application) : AndroidViewModel(application) {
                     } else {
                         modelManager.ensureModelProvisioned(verifyHash = true)
                     }
+                } else {
+                    modelManager.recheckModelAvailability()
                 }
             }
         }
@@ -559,13 +561,17 @@ class MouseViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
-            showToast("Loading built-in ATLAS Core model into RAM...")
+            showToast("Preparing and verifying built-in ATLAS Core model...")
             val (_, _, preferredCtx) = readAiModelInferenceConfig()
-            val res = mouseEngine.localProvider.modelManager.loadBuiltInModel(preferredContextSize = preferredCtx)
-            if (res.success) {
-                showToast("ATLAS Core loaded (${res.loadTimeMs}ms, +${res.memoryUsedMb}MB RAM)")
+            val manager = mouseEngine.localProvider.modelManager
+            val res = manager.loadBuiltInModel(preferredContextSize = preferredCtx)
+            if (res.success && manager.runtime.isModelLoaded) {
+                showToast("ATLAS Core neural runtime active (${res.loadTimeMs}ms, +${res.memoryUsedMb}MB RAM)")
             } else {
-                showToast("Core model standby: ${res.errorMessage}")
+                val err = res.errorMessage
+                    ?: manager.builtInModelState.value.lastError
+                    ?: "Built-in GGUF model could not be loaded."
+                showToast("Load failed: $err")
             }
         }
     }
@@ -575,6 +581,21 @@ class MouseViewModel(application: Application) : AndroidViewModel(application) {
         showToast("ATLAS Core model unloaded from RAM.")
     }
 
+    fun recheckBuiltInCoreModel() {
+        viewModelScope.launch {
+            val state = mouseEngine.localProvider.modelManager.recheckModelAvailability()
+            val msg = when {
+                state.status == com.example.ai.runtime.ModelRuntimeStatus.LOADED_ACTIVE ->
+                    "ATLAS Core active (${state.diagnosticCategory.label})."
+                state.status == com.example.ai.runtime.ModelRuntimeStatus.READY_STANDBY ->
+                    "Model detected (${state.diagnosticCategory.label}) via ${state.deliveryMethod?.label ?: "APK/PAD"}."
+                else ->
+                    "${state.diagnosticCategory.label}: ${state.lastError ?: state.sourceDetail ?: "Unavailable"}"
+            }
+            showToast(msg)
+        }
+    }
+
     fun reverifyBuiltInCoreModel() {
         viewModelScope.launch {
             val manager = mouseEngine.localProvider.modelManager
@@ -582,12 +603,12 @@ class MouseViewModel(application: Application) : AndroidViewModel(application) {
             val state = manager.builtInModelState.value
             val verified = state.isChecksumVerified == true
             val msg = when {
-                file != null && verified -> "Built-in GGUF integrity verified (SHA-256 match)."
+                file != null && verified -> "Built-in GGUF verified (size + GGUF v${state.ggufVersion ?: 3} + SHA-256)."
                 state.status == com.example.ai.runtime.ModelRuntimeStatus.ERROR ->
-                    "Integrity FAILED: ${state.lastError ?: "Corrupt or mismatched GGUF"}"
+                    "Verification failed: ${state.lastError ?: "Corrupt or mismatched GGUF"}"
                 state.status == com.example.ai.runtime.ModelRuntimeStatus.UNAVAILABLE_DEGRADED ->
-                    "Degraded Mode: ${state.lastError ?: "GGUF weights unavailable"}"
-                else -> "Integrity status: ${state.lastError ?: "Check Settings"}"
+                    "Weights unavailable: ${state.lastError ?: "No GGUF package found"}"
+                else -> "Integrity check: ${state.lastError ?: "Check ATLAS Core status"}"
             }
             showToast(msg)
         }
@@ -718,6 +739,7 @@ class MouseViewModel(application: Application) : AndroidViewModel(application) {
     // Hardware & Telemetry
     fun refreshHardwareAndTelemetry() {
         viewModelScope.launch(Dispatchers.IO) {
+            mouseEngine.localProvider.modelManager.recheckModelAvailability()
             val audit = mouseEngine.localProvider.auditHardware()
             val telemetry = deviceControlService.getTelemetry()
             _uiState.update { it.copy(hardwareAudit = audit, telemetry = telemetry) }

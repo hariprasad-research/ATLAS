@@ -470,11 +470,30 @@ class LocalGgufRuntime {
     fun getProcessMemoryMb(): Long {
         return try {
             val pssKb = Debug.getPss()
-            if (pssKb > 0) pssKb / 1024L
-            else (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1024L * 1024L)
+            if (pssKb > 0) {
+                pssKb / 1024L
+            } else {
+                readProcVmRssMb()
+                    ?: (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1024L * 1024L)
+            }
         } catch (_: Throwable) {
             (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1024L * 1024L)
         }
+    }
+
+    private fun readProcVmRssMb(): Long? {
+        return runCatching {
+            val statusFile = File("/proc/self/status")
+            if (!statusFile.exists()) return null
+            statusFile.useLines { lines ->
+                lines.firstOrNull { it.startsWith("VmRSS:") }
+                    ?.substringAfter("VmRSS:")
+                    ?.trim()
+                    ?.substringBefore(" ")
+                    ?.toLongOrNull()
+                    ?.div(1024L)
+            }
+        }.getOrNull()
     }
 
     companion object {

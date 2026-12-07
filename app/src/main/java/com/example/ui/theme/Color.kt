@@ -2,33 +2,40 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Cybernetic MOUSE AI Palette
-val BackgroundDark = Color(0xFF0B0F19)
-val SurfaceDark = Color(0xFF111827)
-val SurfaceVariantDark = Color(0xFF182234)
-val SurfaceContainerDark = Color(0xFF131C2C)
-val SurfaceHighlight = Color(0xFF1F2D44)
+// Deep Navy / Near-Black ATLAS Surface Hierarchy
+val BackgroundDark = Color(0xFF070B14)
+val SurfaceDark = Color(0xFF0C1220)
+val SurfaceContainerDark = Color(0xFF11192B)
+val SurfaceVariantDark = Color(0xFF152036)
+val SurfaceHighlight = Color(0xFF1C2B46)
+val ComposerSurfaceDark = Color(0xFF101829)
+val DrawerScrimDark = Color(0xB804070D)
 
-val CyanPrimary = Color(0xFF00E5FF)
-val CyanPrimaryContainer = Color(0xFF003B44)
-val OnCyanPrimary = Color(0xFF001E24)
-val OnCyanPrimaryContainer = Color(0xFF80F2FF)
+// Refined Cyan Accent System
+val CyanPrimary = Color(0xFF22D3EE)
+val CyanPrimaryContainer = Color(0xFF0B3242)
+val OnCyanPrimary = Color(0xFF031920)
+val OnCyanPrimaryContainer = Color(0xFFA5F3FC)
+val UserBubbleContainer = Color(0xFF0F2D3D)
 
-val AmberSecondary = Color(0xFFFFB300)
-val AmberSecondaryContainer = Color(0xFF453000)
+// Secondary & Tertiary Semantic Accents
+val AmberSecondary = Color(0xFFF59E0B)
+val AmberSecondaryContainer = Color(0xFF3F2B04)
 val OnAmberSecondary = Color(0xFF241800)
-val OnAmberSecondaryContainer = Color(0xFFFFE082)
+val OnAmberSecondaryContainer = Color(0xFFFDE68A)
 
 val VioletTertiary = Color(0xFF8B5CF6)
-val VioletTertiaryContainer = Color(0xFF3B1E6D)
+val VioletTertiaryContainer = Color(0xFF2E1A54)
 
-val AccentGreen = Color(0xFF00E676)
-val AccentRed = Color(0xFFFF5252)
+// Status Indicators
+val AccentGreen = Color(0xFF10B981)
+val AccentRed = Color(0xFFEF4444)
 val AccentBlue = Color(0xFF38BDF8)
 
-val TextPrimary = Color(0xFFF3F4F6)
-val TextSecondary = Color(0xFF9CA3AF)
-val TextMuted = Color(0xFF6B7280)
+// Crisp High-Contrast Typography & Subtle Borders
+val TextPrimary = Color(0xFFF1F5F9)
+val TextSecondary = Color(0xFF94A3B8)
+val TextMuted = Color(0xFF64748B)
 
-val BorderSubtle = Color(0xFF26334D)
-val BorderActive = Color(0xFF00E5FF)
+val BorderSubtle = Color(0xFF1E293B)
+val BorderActive = Color(0xFF22D3EE)

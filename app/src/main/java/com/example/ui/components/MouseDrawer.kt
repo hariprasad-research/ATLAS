@@ -9,13 +9,17 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -44,6 +48,7 @@ import androidx.compose.material.icons.filled.TravelExplore
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DrawerDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -101,9 +106,13 @@ fun MouseDrawer(
     onCloseDrawer: () -> Unit
 ) {
     ModalDrawerSheet(
-        modifier = Modifier.width(320.dp),
+        modifier = Modifier
+            .fillMaxHeight()
+            .fillMaxWidth(0.86f)
+            .widthIn(max = 320.dp),
         drawerContainerColor = SurfaceDark,
-        drawerContentColor = TextPrimary
+        drawerContentColor = TextPrimary,
+        windowInsets = WindowInsets.ime.union(DrawerDefaults.windowInsets)
     ) {
         AtlasNavigationContent(
             uiState = uiState,
@@ -181,6 +190,7 @@ fun AtlasNavigationContent(
             .fillMaxHeight()
             .verticalScroll(rememberScrollState())
             .padding(14.dp)
+            .testTag("drawer_scroll_container")
     ) {
         // HEADER — Clickable ATLAS Logo opening Personal Knowledge Profile
         val isProfileSelected = uiState.currentScreen == MouseScreen.PERSONAL_PROFILE

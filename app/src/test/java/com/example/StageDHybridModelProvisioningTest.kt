@@ -33,9 +33,24 @@ import com.example.security.NetworkAuditTracker
 import com.example.security.PermissionGate
 import com.example.security.RequestSource
 import com.google.android.play.core.assetpacks.model.AssetPackStatus
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import com.example.ai.runtime.ModelDiagnosticCategory
+import com.example.ai.runtime.normalizeAssetPath
+import com.example.ui.MouseUiState
+import com.example.ui.screens.SettingsScreen
+import com.example.ui.theme.MouseTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -53,12 +68,17 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowStatFs
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
+import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.CRC32
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -66,6 +86,9 @@ class StageDHybridModelProvisioningTest {
 
     @get:Rule
     val tempFolder = TemporaryFolder()
+
+    @get:Rule
+    val composeRule = createComposeRule()
 
     private lateinit var context: Context
     private lateinit var db: AppDatabase
@@ -316,7 +339,11 @@ class StageDHybridModelProvisioningTest {
 
     @Test
     fun `6_missing asset enters UNAVAILABLE_DEGRADED without crashing`() = runBlocking {
-        val manager = LocalModelManager(context = context)
+        val absentManifest = AtlasModelManifest.canonical.copy(
+            assetPath = "models/missing_unbundled_test.gguf",
+            playAssetPackName = "missing_pad_pack"
+        )
+        val manager = LocalModelManager(context = context, manifest = absentManifest)
         assertFalse(manager.assetExists())
         assertFalse(manager.hasLoadableModelSource())
 
@@ -521,17 +548,22 @@ class StageDHybridModelProvisioningTest {
         })
         assertTrue(noPlayStoreSource.probe(manifest) is ModelAssetProbe.Unavailable)
 
-        // State 4: Default PAD fallback inside HybridModelAssetSource when APK asset missing
+        // State 4: Default PAD fallback inside HybridModelAssetSource when APK asset is absent
+        val padOnlyManifest = manifest.copy(assetPath = "models/pad_only_test.gguf")
         val hybridUnavailable = HybridModelAssetSource(
             listOf(ApkAssetModelSource(context), notInstalledSource)
         )
-        val unavailableManager = LocalModelManager(context = context, manifest = manifest, assetSource = hybridUnavailable)
+        val unavailableManager = LocalModelManager(
+            context = context,
+            manifest = padOnlyManifest,
+            assetSource = hybridUnavailable
+        )
         assertNull(unavailableManager.ensureModelProvisioned())
         assertEquals(ModelRuntimeStatus.UNAVAILABLE_DEGRADED, unavailableManager.builtInModelState.value.status)
 
-        // State 5: Installed PAD pack directory -> provisions & verifies cleanly
+        // State 5: Installed PAD pack directory -> provisions & verifies cleanly when APK asset is absent
         val padAssetsRoot = tempFolder.newFolder("pad_assets")
-        val padModelFile = File(padAssetsRoot, manifest.assetPath).apply {
+        val padModelFile = File(padAssetsRoot, padOnlyManifest.assetPath).apply {
             parentFile?.mkdirs()
             writeBytes(payload)
         }
@@ -539,13 +571,13 @@ class StageDHybridModelProvisioningTest {
 
         val installedPadSource = PlayAssetDeliveryModelSource(object : PlayAssetPackGateway {
             override fun getPackLocation(packName: String): PlayAssetPackLocation? =
-                if (packName == manifest.playAssetPackName) PlayAssetPackLocation(padAssetsRoot.absolutePath) else null
+                if (packName == padOnlyManifest.playAssetPackName) PlayAssetPackLocation(padAssetsRoot.absolutePath) else null
 
             override fun queryPackStatus(packName: String): PlayAssetPackStatusInfo =
                 PlayAssetPackStatusInfo(AssetPackStatus.COMPLETED)
         })
         val hybridPad = HybridModelAssetSource(listOf(ApkAssetModelSource(context), installedPadSource))
-        val padManager = LocalModelManager(context = context, manifest = manifest, assetSource = hybridPad)
+        val padManager = LocalModelManager(context = context, manifest = padOnlyManifest, assetSource = hybridPad)
 
         val provisioned = padManager.ensureModelProvisioned(verifyHash = true)
         assertNotNull(provisioned)
@@ -569,8 +601,14 @@ class StageDHybridModelProvisioningTest {
         assertEquals(0, NetworkAuditTracker.getEventsSince(auditStart).size)
         provisioned!!.delete()
 
-        // When weights are absent (no bundled asset on disk), LocalInferenceProvider runs offline Degraded Mode cleanly
-        val absentManager = LocalModelManager(context = context)
+        // When weights are absent, LocalInferenceProvider runs offline Degraded Mode cleanly
+        val absentManager = LocalModelManager(
+            context = context,
+            manifest = AtlasModelManifest.canonical.copy(
+                assetPath = "models/missing_unbundled_test.gguf",
+                playAssetPackName = "missing_pad_pack"
+            )
+        )
         val provider = LocalInferenceProvider(
             context = context,
             memoryDao = db.memoryDao(),
@@ -584,5 +622,308 @@ class StageDHybridModelProvisioningTest {
         assertFalse(result.isOnline)
         assertFalse(result.isGenuineNeuralInference)
         assertEquals(0, NetworkAuditTracker.getEventsSince(auditStart).size)
+    }
+
+    @Test
+    fun `15_apk asset source resolves uncompressed ZIP_STORED entry even when AssetManager list does not expose nested file`() = runBlocking {
+        assertEquals("models/smollm2_360m.gguf", normalizeAssetPath("assets/models/smollm2_360m.gguf"))
+        assertEquals("models/smollm2_360m.gguf", normalizeAssetPath("/models/smollm2_360m.gguf"))
+
+        val payload = buildSyntheticGgufBytes(totalBytes = 8192)
+        val manifest = testManifestFor(payload).copy(
+            assetPath = "models/zip_fallback_test.gguf",
+            playAssetPackName = "missing_pad_pack"
+        )
+        val fakeApk = tempFolder.newFile("ATLAS-synthetic-standalone.apk")
+
+        // Create a real ZIP archive containing uncompressed ZIP_STORED assets/models/smollm2_360m.gguf
+        ZipOutputStream(FileOutputStream(fakeApk)).use { zos ->
+            val entry = ZipEntry("assets/${manifest.assetPath}").apply {
+                method = ZipEntry.STORED
+                size = payload.size.toLong()
+                compressedSize = payload.size.toLong()
+                crc = CRC32().apply { update(payload) }.value
+            }
+            zos.putNextEntry(entry)
+            zos.write(payload)
+            zos.closeEntry()
+        }
+
+        // Robolectric's context.assets does NOT contain the synthetic asset; ApkAssetModelSource must still find & extract it from the APK ZIP
+        val apkSource = ApkAssetModelSource(context) { listOf(fakeApk.absolutePath) }
+        val probe = apkSource.probeNow(manifest)
+        assertTrue("Expected Available probe from APK package fallback, got $probe", probe is ModelAssetProbe.Available)
+        assertEquals(payload.size.toLong(), (probe as ModelAssetProbe.Available).knownByteSize)
+
+        val hybridSource = HybridModelAssetSource(
+            listOf(
+                apkSource,
+                PlayAssetDeliveryModelSource(object : PlayAssetPackGateway {
+                    override fun getPackLocation(packName: String): PlayAssetPackLocation? = null
+                    override fun queryPackStatus(packName: String): PlayAssetPackStatusInfo =
+                        PlayAssetPackStatusInfo(AssetPackStatus.NOT_INSTALLED)
+                })
+            )
+        )
+        val manager = LocalModelManager(context = context, manifest = manifest, assetSource = hybridSource)
+        val extracted = manager.ensureModelProvisioned(verifyHash = true)
+        assertNotNull(extracted)
+        assertEquals(payload.size.toLong(), extracted!!.length())
+        assertEquals(ModelDeliveryMethod.APK_ASSET, manager.builtInModelState.value.deliveryMethod)
+        assertEquals(true, manager.builtInModelState.value.isChecksumVerified)
+        assertEquals(ModelRuntimeStatus.READY_STANDBY, manager.builtInModelState.value.status)
+    }
+
+    @Test
+    fun `16_provisioning emits explicit PROVISIONING and VERIFYING transitions before READY_STANDBY`() = runBlocking {
+        val payload = buildSyntheticGgufBytes(totalBytes = 4096)
+        val manifest = testManifestFor(payload)
+        val apkFake = FakeModelAssetSource(ModelDeliveryMethod.APK_ASSET, { payload })
+        val manager = LocalModelManager(context = context, manifest = manifest, assetSource = apkFake)
+
+        val observedStatuses = Collections.synchronizedList(mutableListOf<ModelRuntimeStatus>())
+        val collectJob = launch(Dispatchers.Unconfined) {
+            manager.builtInModelState.collect { observedStatuses.add(it.status) }
+        }
+        try {
+            val file = manager.ensureModelProvisioned(verifyHash = true)
+            assertNotNull(file)
+            assertTrue("Expected PROVISIONING in transition history: $observedStatuses", observedStatuses.contains(ModelRuntimeStatus.PROVISIONING))
+            assertTrue("Expected VERIFYING in transition history: $observedStatuses", observedStatuses.contains(ModelRuntimeStatus.VERIFYING))
+            assertEquals(ModelRuntimeStatus.READY_STANDBY, manager.builtInModelState.value.status)
+
+            val provIdx = observedStatuses.indexOf(ModelRuntimeStatus.PROVISIONING)
+            val verifyIdx = observedStatuses.indexOf(ModelRuntimeStatus.VERIFYING)
+            assertTrue("PROVISIONING must precede VERIFYING", provIdx in 0 until verifyIdx)
+        } finally {
+            collectJob.cancel()
+        }
+    }
+
+    @Test
+    fun `17_settings ui accurately reflects all seven Phase 4 ATLAS Core states and bundled pending state`() {
+        var currentModel by mutableStateOf(
+            ManagedModel(status = ModelRuntimeStatus.UNAVAILABLE_DEGRADED, lastError = "Offline model weights missing")
+        )
+
+        composeRule.setContent {
+            MouseTheme {
+                SettingsScreen(
+                    uiState = MouseUiState(builtInModel = currentModel),
+                    onSelectInteractionMode = {},
+                    onSetPreference = { _, _, _, _ -> },
+                    onNavigate = {}
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("UNAVAILABLE").assertIsDisplayed()
+
+        // Bundled in APK before extraction shows Bundled rather than Unavailable
+        currentModel = ManagedModel(
+            status = ModelRuntimeStatus.READY_STANDBY,
+            deliveryMethod = ModelDeliveryMethod.APK_ASSET,
+            provisionedBytes = 0L
+        )
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("READY").assertIsDisplayed()
+        composeRule.onNodeWithText("Bundled (258 MB GGUF • Pending Extract)").assertIsDisplayed()
+
+        currentModel = ManagedModel(status = ModelRuntimeStatus.PROVISIONING)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("PROVISIONING").assertIsDisplayed()
+
+        currentModel = ManagedModel(status = ModelRuntimeStatus.VERIFYING)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("VERIFYING").assertIsDisplayed()
+
+        currentModel = ManagedModel(status = ModelRuntimeStatus.LOADING)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("LOADING").assertIsDisplayed()
+
+        currentModel = ManagedModel(
+            status = ModelRuntimeStatus.LOADED_ACTIVE,
+            deliveryMethod = ModelDeliveryMethod.APK_ASSET,
+            provisionedBytes = ManagedModel.BUILTIN_MODEL_SIZE_BYTES,
+            ggufVersion = 3,
+            tensorCount = 290L,
+            isChecksumVerified = true
+        )
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("NEURAL ACTIVE").assertIsDisplayed()
+
+        currentModel = ManagedModel(
+            status = ModelRuntimeStatus.ERROR,
+            diagnosticCategory = ModelDiagnosticCategory.CHECKSUM_MISMATCH,
+            lastError = "Built-in GGUF SHA-256 verification failed"
+        )
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("ERROR").assertIsDisplayed()
+        composeRule.onNodeWithText("Integrity / Checksum Mismatch").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Built-in GGUF SHA-256 verification failed").performScrollTo().assertIsDisplayed()
+
+        // Verify Build Identity, manifest version, probed asset path, active source, and Recheck button
+        composeRule.onNodeWithText("assets/models/smollm2_360m.gguf", substring = true).performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("v${currentModel.appVersionName} (vc${currentModel.appVersionCode})", substring = true).performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("recheck_core_button").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun `18_split apk discovery streams GGUF cleanly without extraction during recheck`() = runBlocking {
+        val payload = buildSyntheticGgufBytes(totalBytes = 8192)
+        val manifest = testManifestFor(payload).copy(
+            assetPath = "models/split_apk_test.gguf",
+            playAssetPackName = "missing_pad_pack"
+        )
+        val baseApk = tempFolder.newFile("base.apk")
+        val splitApk = tempFolder.newFile("split_config.arm64_v8a.apk")
+
+        // Base APK does NOT contain the model; split APK contains uncompressed ZIP_STORED entry
+        ZipOutputStream(FileOutputStream(baseApk)).use { zos ->
+            val dummy = "manifest".toByteArray()
+            zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+            zos.write(dummy)
+            zos.closeEntry()
+        }
+        ZipOutputStream(FileOutputStream(splitApk)).use { zos ->
+            val entry = ZipEntry("assets/${manifest.assetPath}").apply {
+                method = ZipEntry.STORED
+                size = payload.size.toLong()
+                compressedSize = payload.size.toLong()
+                crc = CRC32().apply { update(payload) }.value
+            }
+            zos.putNextEntry(entry)
+            zos.write(payload)
+            zos.closeEntry()
+        }
+
+        val padCalledCount = AtomicInteger(0)
+        val splitSource = ApkAssetModelSource(context) { listOf(baseApk.absolutePath, splitApk.absolutePath) }
+        val spyPadSource = PlayAssetDeliveryModelSource(object : PlayAssetPackGateway {
+            override fun getPackLocation(packName: String): PlayAssetPackLocation? {
+                padCalledCount.incrementAndGet()
+                return null
+            }
+            override fun queryPackStatus(packName: String): PlayAssetPackStatusInfo? {
+                padCalledCount.incrementAndGet()
+                return PlayAssetPackStatusInfo(AssetPackStatus.NOT_INSTALLED)
+            }
+        })
+
+        val hybrid = HybridModelAssetSource(listOf(splitSource, spyPadSource))
+        val manager = LocalModelManager(context = context, manifest = manifest, assetSource = hybrid)
+
+        // Recheck availability MUST detect split APK model WITHOUT extracting to disk
+        val checked = manager.recheckModelAvailability()
+        assertEquals(ModelRuntimeStatus.READY_STANDBY, checked.status)
+        assertEquals(ModelDeliveryMethod.APK_ASSET, checked.deliveryMethod)
+        assertEquals(ModelDiagnosticCategory.MODEL_DETECTED_ZIP_FALLBACK, checked.diagnosticCategory)
+        assertEquals("assets/${manifest.assetPath}", checked.probedAssetPath)
+        assertEquals(0, padCalledCount.get())
+        assertFalse("Recheck must NOT extract model weights", manager.getBuiltInModelFile().exists())
+
+        // Now full extraction succeeds from split APK ZIP stream
+        val extracted = manager.ensureModelProvisioned(verifyHash = true)
+        assertNotNull(extracted)
+        assertEquals(payload.size.toLong(), extracted!!.length())
+        assertEquals(ModelRuntimeStatus.READY_STANDBY, manager.builtInModelState.value.status)
+        assertEquals(ModelDiagnosticCategory.READY_STANDBY_DISK, manager.builtInModelState.value.diagnosticCategory)
+        assertEquals(true, manager.builtInModelState.value.isChecksumVerified)
+    }
+
+    @Test
+    fun `19_distinguishes missing package vs inaccessible asset archive in diagnostics`() = runBlocking {
+        val payload = buildSyntheticGgufBytes(totalBytes = 4096)
+        val manifest = testManifestFor(payload).copy(
+            assetPath = "models/diagnostic_missing_test.gguf",
+            playAssetPackName = "missing_pad_pack"
+        )
+
+        // Case A: Readable APK exists, asset genuinely not packaged -> MODEL_NOT_PACKAGED
+        val emptyApk = tempFolder.newFile("empty-assets.apk")
+        ZipOutputStream(FileOutputStream(emptyApk)).use { zos ->
+            zos.putNextEntry(ZipEntry("AndroidManifest.xml"))
+            zos.write("ok".toByteArray())
+            zos.closeEntry()
+        }
+        val missingSource = ApkAssetModelSource(context) { listOf(emptyApk.absolutePath) }
+        val missingManager = LocalModelManager(
+            context = context,
+            manifest = manifest,
+            assetSource = HybridModelAssetSource(listOf(missingSource))
+        )
+        val missingState = missingManager.recheckModelAvailability()
+        assertEquals(ModelRuntimeStatus.UNAVAILABLE_DEGRADED, missingState.status)
+        assertEquals(ModelDiagnosticCategory.MODEL_NOT_PACKAGED, missingState.diagnosticCategory)
+        assertTrue(missingState.lastError.orEmpty().contains("not present", ignoreCase = true))
+
+        // Case B: Corrupt/unreadable APK ZIP causes IOException -> MODEL_PACKAGED_INACCESSIBLE with trace preserved
+        val corruptApk = tempFolder.newFile("corrupt-unreadable.apk").apply {
+            writeText("NOT_A_VALID_ZIP_ARCHIVE")
+        }
+        val inaccessibleSource = ApkAssetModelSource(context) { listOf(corruptApk.absolutePath) }
+        val inaccessibleManager = LocalModelManager(
+            context = context,
+            manifest = manifest,
+            assetSource = HybridModelAssetSource(listOf(inaccessibleSource))
+        )
+        val inaccessibleState = inaccessibleManager.recheckModelAvailability()
+        assertEquals(ModelRuntimeStatus.UNAVAILABLE_DEGRADED, inaccessibleState.status)
+        assertEquals(ModelDiagnosticCategory.MODEL_PACKAGED_INACCESSIBLE, inaccessibleState.diagnosticCategory)
+        assertTrue(
+            "Expected inaccessible asset diagnostic message, got: ${inaccessibleState.lastError}",
+            inaccessibleState.lastError.orEmpty().contains("could not be opened", ignoreCase = true)
+        )
+        assertTrue(
+            "Expected ZipFile error preserved in discoveryDetail: ${inaccessibleState.discoveryDetail}",
+            inaccessibleState.discoveryDetail.orEmpty().contains("ZipFile error", ignoreCase = true)
+        )
+    }
+
+    @Test
+    fun `20_settings recheck button triggers non-destructive diagnostic check without extraction`() {
+        var recheckClicks = 0
+        var verifyClicks = 0
+        val sampleModel = ManagedModel(
+            status = ModelRuntimeStatus.READY_STANDBY,
+            deliveryMethod = ModelDeliveryMethod.APK_ASSET,
+            diagnosticCategory = ModelDiagnosticCategory.MODEL_DETECTED_ZIP_FALLBACK,
+            discoveryDetail = "openFd->FileNotFoundException | open->FileNotFoundException | ZipFile(base.apk)=assets/models/smollm2_360m.gguf"
+        )
+
+        composeRule.setContent {
+            MouseTheme {
+                SettingsScreen(
+                    uiState = MouseUiState(builtInModel = sampleModel),
+                    onSelectInteractionMode = {},
+                    onSetPreference = { _, _, _, _ -> },
+                    onRecheckCoreModel = { recheckClicks++ },
+                    onReverifyCoreModel = { verifyClicks++ },
+                    onNavigate = {}
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Packaged (Recovered via APK ZIP)").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("atlas_core_discovery_trace").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("recheck_core_button").performScrollTo().performClick()
+        composeRule.waitForIdle()
+
+        assertEquals(1, recheckClicks)
+        assertEquals(0, verifyClicks)
+    }
+
+    @Test
+    fun `21_manifest enforces immutable commit SHA-1 and pinned Hugging Face GGUF URL`() {
+        val canonical = AtlasModelManifest.canonical
+        assertTrue(
+            "Immutable commit must be a 40-char lowercase SHA-1",
+            Regex("^[0-9a-f]{40}$").matches(canonical.immutableCommit)
+        )
+        assertTrue(
+            "Pinned URL must point strictly to HTTPS Hugging Face resolve endpoint at immutable commit",
+            canonical.pinnedUrl.startsWith("https://huggingface.co/${canonical.sourceRepository}/resolve/${canonical.immutableCommit}/")
+        )
+        assertTrue(canonical.pinnedUrl.endsWith("/${canonical.originalFilename}"))
     }
 }

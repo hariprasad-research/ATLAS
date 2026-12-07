@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Environment
 import android.os.StatFs
 import android.util.Log
+import com.example.BuildConfig
 import com.example.security.PermissionGate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,6 +25,7 @@ import java.security.MessageDigest
 
 enum class ModelRuntimeStatus {
     PROVISIONING,
+    VERIFYING,
     READY_STANDBY,
     LOADING,
     LOADED_ACTIVE,
@@ -64,7 +66,15 @@ data class ManagedModel(
     val measuredMemoryIncreaseMb: Long? = null,
     val measuredPeakRamMb: Long? = null,
     val measuredTokensPerSec: Double? = null,
-    val lastError: String? = null
+    val lastError: String? = null,
+    val appVersionName: String = BuildConfig.VERSION_NAME,
+    val appVersionCode: Int = BuildConfig.VERSION_CODE,
+    val buildCommitSha: String = BuildConfig.ATLAS_BUILD_COMMIT_SHA,
+    val manifestVersion: Int = AtlasModelManifest.canonical.manifestVersion,
+    val activeSourceImpl: String = "HybridModelAssetSource",
+    val probedAssetPath: String = "assets/${normalizeAssetPath(AtlasModelManifest.canonical.assetPath)}",
+    val diagnosticCategory: ModelDiagnosticCategory = ModelDiagnosticCategory.MODEL_NOT_PACKAGED,
+    val discoveryDetail: String? = null
 ) {
     companion object {
         val BUILTIN_MODEL_ID: String get() = AtlasModelManifest.canonical.modelId
@@ -128,6 +138,11 @@ class LocalModelManager(
         }
     }
 
+    private fun canonicalProbedAssetPath(): String {
+        val norm = normalizeAssetPath(manifest.assetPath)
+        return if (norm.isBlank()) manifest.assetPath else "assets/$norm"
+    }
+
     private fun defaultManagedModel(): ManagedModel = ManagedModel(
         id = manifest.modelId,
         modelVersion = manifest.modelVersion,
@@ -142,7 +157,10 @@ class LocalModelManager(
         expectedSha256 = manifest.sha256,
         license = manifest.license,
         sourceRepository = manifest.sourceRepository,
-        immutableCommit = manifest.immutableCommit
+        immutableCommit = manifest.immutableCommit,
+        manifestVersion = manifest.manifestVersion,
+        activeSourceImpl = assetSource.implementationName,
+        probedAssetPath = canonicalProbedAssetPath()
     )
 
     fun hasLoadableModelSource(): Boolean {
@@ -157,16 +175,61 @@ class LocalModelManager(
 
     private suspend fun probeAssetSuspend(): ModelAssetProbe = assetSource.probe(manifest)
 
+    private fun extractResolutionDiagnostics(
+        probe: ModelAssetProbe,
+        resolution: HybridSourceResolution?
+    ): Triple<String, ModelDiagnosticCategory, String?> {
+        val activeImpl = resolution?.activeSourceImpl ?: assetSource.implementationName
+        val trace = resolution?.traceSummary ?: when (probe) {
+            is ModelAssetProbe.Available -> probe.traceDetail
+            is ModelAssetProbe.Pending -> probe.detail
+            is ModelAssetProbe.Unavailable -> probe.traceDetail
+        }
+        val category = resolution?.diagnosticCategory ?: when (probe) {
+            is ModelAssetProbe.Available -> probe.diagnosticCategory
+            is ModelAssetProbe.Pending -> ModelDiagnosticCategory.PAD_PENDING
+            is ModelAssetProbe.Unavailable -> if (probe.isInaccessibleError) {
+                ModelDiagnosticCategory.MODEL_PACKAGED_INACCESSIBLE
+            } else {
+                ModelDiagnosticCategory.MODEL_NOT_PACKAGED
+            }
+        }
+        return Triple(activeImpl, category, trace.ifBlank { null })
+    }
+
     private fun inspectInitialState(): ManagedModel {
+        val resolution = (assetSource as? HybridModelAssetSource)?.resolveNow(manifest)
+        val probe = resolution?.selectedProbe
+            ?: resolution?.probes?.firstOrNull { it is ModelAssetProbe.Pending }
+            ?: resolution?.let {
+                ModelAssetProbe.Unavailable(
+                    deliveryMethod = assetSource.deliveryMethod,
+                    reason = it.summaryReason,
+                    isInaccessibleError = it.diagnosticCategory == ModelDiagnosticCategory.MODEL_PACKAGED_INACCESSIBLE,
+                    traceDetail = it.traceSummary
+                )
+            }
+            ?: probeAssetNow()
+        return buildInspectedState(probe, resolution, includeStorageCheck = false)
+    }
+
+    private fun buildInspectedState(
+        probe: ModelAssetProbe,
+        resolution: HybridSourceResolution?,
+        includeStorageCheck: Boolean
+    ): ManagedModel {
         val file = getBuiltInModelFile()
-        val probe = probeAssetNow()
+        val (activeImpl, probeCategory, traceDetail) = extractResolutionDiagnostics(probe, resolution)
         val base = defaultManagedModel().copy(
             deliveryMethod = (probe as? ModelAssetProbe.Available)?.deliveryMethod,
             sourceDetail = when (probe) {
                 is ModelAssetProbe.Available -> probe.detail
                 is ModelAssetProbe.Pending -> probe.detail
                 is ModelAssetProbe.Unavailable -> probe.reason
-            }
+            },
+            activeSourceImpl = activeImpl,
+            probedAssetPath = resolution?.probedAssetPath ?: canonicalProbedAssetPath(),
+            discoveryDetail = traceDetail
         )
 
         return if (file.exists()) {
@@ -174,7 +237,13 @@ class LocalModelManager(
             val parsedHeader = inspectGgufHeader(file)
             val headerFailure = validateParsedHeader(parsedHeader)
             val sizeValid = len == manifest.fileSizeBytes
-            val isLoaded = runtime.activeModelPath == file.absolutePath
+            val isLoaded = runtime.isModelLoaded && runtime.activeModelPath == file.absolutePath
+            val cachedOk = verifiedStamp?.let {
+                it.byteLength == len &&
+                    it.lastModifiedMs == file.lastModified() &&
+                    it.sha256.equals(manifest.sha256, ignoreCase = true)
+            } ?: false
+
             when {
                 headerFailure != null || !sizeValid -> {
                     val reason = headerFailure
@@ -187,47 +256,113 @@ class LocalModelManager(
                         tensorCount = parsedHeader.tensorCount,
                         contextLength = parsedHeader.contextLength,
                         detectedArchitecture = parsedHeader.architecture,
+                        diagnosticCategory = ModelDiagnosticCategory.CHECKSUM_MISMATCH,
                         lastError = reason
                     )
                 }
                 isLoaded && runtime.isActivelyGenerating -> base.copy(
                     status = ModelRuntimeStatus.ACTIVELY_GENERATING,
                     provisionedBytes = len,
+                    actualSha256 = verifiedStamp?.sha256,
+                    isChecksumVerified = if (cachedOk) true else null,
                     ggufVersion = parsedHeader.version,
                     tensorCount = parsedHeader.tensorCount,
                     contextLength = parsedHeader.contextLength,
-                    detectedArchitecture = parsedHeader.architecture ?: base.architecture
+                    detectedArchitecture = parsedHeader.architecture ?: base.architecture,
+                    diagnosticCategory = ModelDiagnosticCategory.NEURAL_ACTIVE
                 )
                 isLoaded -> base.copy(
                     status = ModelRuntimeStatus.LOADED_ACTIVE,
                     provisionedBytes = len,
+                    actualSha256 = verifiedStamp?.sha256,
+                    isChecksumVerified = if (cachedOk) true else null,
                     ggufVersion = parsedHeader.version,
                     tensorCount = parsedHeader.tensorCount,
                     contextLength = parsedHeader.contextLength,
-                    detectedArchitecture = parsedHeader.architecture ?: base.architecture
+                    detectedArchitecture = parsedHeader.architecture ?: base.architecture,
+                    diagnosticCategory = ModelDiagnosticCategory.NEURAL_ACTIVE
                 )
                 else -> base.copy(
                     status = ModelRuntimeStatus.READY_STANDBY,
                     provisionedBytes = len,
+                    actualSha256 = verifiedStamp?.sha256,
+                    isChecksumVerified = if (cachedOk) true else null,
                     ggufVersion = parsedHeader.version,
                     tensorCount = parsedHeader.tensorCount,
                     contextLength = parsedHeader.contextLength,
-                    detectedArchitecture = parsedHeader.architecture ?: base.architecture
+                    detectedArchitecture = parsedHeader.architecture ?: base.architecture,
+                    diagnosticCategory = ModelDiagnosticCategory.READY_STANDBY_DISK
                 )
             }
         } else {
             when (probe) {
-                is ModelAssetProbe.Available -> base.copy(status = ModelRuntimeStatus.READY_STANDBY)
+                is ModelAssetProbe.Available -> {
+                    if (includeStorageCheck) {
+                        val (storageOk, storageMsg) = checkStorageAvailability()
+                        if (!storageOk) {
+                            return base.copy(
+                                status = ModelRuntimeStatus.ERROR,
+                                diagnosticCategory = ModelDiagnosticCategory.INSUFFICIENT_STORAGE,
+                                lastError = storageMsg
+                            )
+                        }
+                    }
+                    base.copy(
+                        status = ModelRuntimeStatus.READY_STANDBY,
+                        diagnosticCategory = probeCategory
+                    )
+                }
                 is ModelAssetProbe.Pending -> base.copy(
                     status = ModelRuntimeStatus.UNAVAILABLE_DEGRADED,
-                    lastError = probe.detail
+                    diagnosticCategory = ModelDiagnosticCategory.PAD_PENDING,
+                    lastError = "Play Asset Delivery pack '${manifest.playAssetPackName}' is still provisioning (${probe.detail}). Local knowledge mode active meanwhile."
                 )
-                is ModelAssetProbe.Unavailable -> base.copy(
-                    status = ModelRuntimeStatus.UNAVAILABLE_DEGRADED,
-                    lastError = "GGUF model unavailable (${probe.reason}). Degraded Local Knowledge Mode active."
-                )
+                is ModelAssetProbe.Unavailable -> {
+                    val reasonPrefix = if (probe.isInaccessibleError) {
+                        "Bundled GGUF asset was found or configured but could not be opened"
+                    } else {
+                        "Offline GGUF weights not present in this build"
+                    }
+                    base.copy(
+                        status = ModelRuntimeStatus.UNAVAILABLE_DEGRADED,
+                        diagnosticCategory = probeCategory,
+                        lastError = "$reasonPrefix (${probe.reason}). Degraded Local Knowledge Mode active."
+                    )
+                }
             }
         }
+    }
+
+    /**
+     * Safely re-probes model availability across APK AssetManager, APK ZIP entries,
+     * Play Asset Delivery, storage headroom, and any already-extracted disk copy WITHOUT
+     * triggering extraction of the 258 MB GGUF payload.
+     */
+    suspend fun recheckModelAvailability(): ManagedModel = withContext(Dispatchers.IO) {
+        val resolution = (assetSource as? HybridModelAssetSource)?.resolve(manifest)
+        val probe = resolution?.selectedProbe
+            ?: resolution?.probes?.firstOrNull { it is ModelAssetProbe.Pending }
+            ?: resolution?.let {
+                ModelAssetProbe.Unavailable(
+                    deliveryMethod = assetSource.deliveryMethod,
+                    reason = it.summaryReason,
+                    isInaccessibleError = it.diagnosticCategory == ModelDiagnosticCategory.MODEL_PACKAGED_INACCESSIBLE,
+                    traceDetail = it.traceSummary
+                )
+            }
+            ?: probeAssetSuspend()
+        val inspected = buildInspectedState(probe, resolution, includeStorageCheck = true)
+        _builtInModelState.update { current ->
+            inspected.copy(
+                measuredLoadTimeMs = current.measuredLoadTimeMs,
+                measuredMemoryBeforeMb = current.measuredMemoryBeforeMb,
+                measuredMemoryAfterMb = current.measuredMemoryAfterMb,
+                measuredMemoryIncreaseMb = current.measuredMemoryIncreaseMb,
+                measuredPeakRamMb = current.measuredPeakRamMb,
+                measuredTokensPerSec = current.measuredTokensPerSec
+            )
+        }
+        _builtInModelState.value
     }
 
     /**
@@ -291,6 +426,7 @@ class LocalModelManager(
             _builtInModelState.update {
                 it.copy(
                     status = ModelRuntimeStatus.ERROR,
+                    diagnosticCategory = ModelDiagnosticCategory.RUNTIME_LOAD_FAILURE,
                     lastError = "Blocked by ATLAS Emergency Stop: model provisioning halted."
                 )
             }
@@ -300,7 +436,19 @@ class LocalModelManager(
         cleanupLeftoverTempFiles()
 
         val targetFile = getBuiltInModelFile()
-        val initialProbe = probeAssetSuspend()
+        val resolution = (assetSource as? HybridModelAssetSource)?.resolve(manifest)
+        val initialProbe = resolution?.selectedProbe
+            ?: resolution?.probes?.firstOrNull { it is ModelAssetProbe.Pending }
+            ?: resolution?.let {
+                ModelAssetProbe.Unavailable(
+                    deliveryMethod = assetSource.deliveryMethod,
+                    reason = it.summaryReason,
+                    isInaccessibleError = it.diagnosticCategory == ModelDiagnosticCategory.MODEL_PACKAGED_INACCESSIBLE,
+                    traceDetail = it.traceSummary
+                )
+            }
+            ?: probeAssetSuspend()
+        val (activeImpl, probeCategory, traceDetail) = extractResolutionDiagnostics(initialProbe, resolution)
 
         if (targetFile.exists()) {
             val len = targetFile.length()
@@ -326,6 +474,9 @@ class LocalModelManager(
                             tensorCount = header.tensorCount,
                             contextLength = header.contextLength,
                             detectedArchitecture = header.architecture,
+                            activeSourceImpl = activeImpl,
+                            discoveryDetail = traceDetail,
+                            diagnosticCategory = ModelDiagnosticCategory.CHECKSUM_MISMATCH,
                             lastError = corruptMsg
                         )
                     }
@@ -339,6 +490,22 @@ class LocalModelManager(
                     cached.sha256.equals(manifest.sha256, ignoreCase = true)
 
                 val hash = if (verifyHash || !cacheValid) {
+                    _builtInModelState.update {
+                        it.copy(
+                            deliveryMethod = (initialProbe as? ModelAssetProbe.Available)?.deliveryMethod ?: it.deliveryMethod,
+                            sourceDetail = (initialProbe as? ModelAssetProbe.Available)?.detail ?: it.sourceDetail,
+                            status = ModelRuntimeStatus.VERIFYING,
+                            provisionedBytes = len,
+                            ggufVersion = header.version,
+                            tensorCount = header.tensorCount,
+                            contextLength = header.contextLength,
+                            detectedArchitecture = header.architecture ?: it.architecture,
+                            activeSourceImpl = activeImpl,
+                            discoveryDetail = traceDetail,
+                            diagnosticCategory = ModelDiagnosticCategory.VERIFICATION_IN_PROGRESS,
+                            lastError = null
+                        )
+                    }
                     calculateSha256(targetFile)
                 } else {
                     cached!!.sha256
@@ -362,6 +529,9 @@ class LocalModelManager(
                                 tensorCount = header.tensorCount,
                                 contextLength = header.contextLength,
                                 detectedArchitecture = header.architecture,
+                                activeSourceImpl = activeImpl,
+                                discoveryDetail = traceDetail,
+                                diagnosticCategory = ModelDiagnosticCategory.CHECKSUM_MISMATCH,
                                 lastError = mismatchMsg
                             )
                         }
@@ -385,6 +555,13 @@ class LocalModelManager(
                             tensorCount = header.tensorCount,
                             contextLength = header.contextLength,
                             detectedArchitecture = header.architecture ?: it.architecture,
+                            activeSourceImpl = activeImpl,
+                            discoveryDetail = traceDetail,
+                            diagnosticCategory = if (runtime.isModelLoaded) {
+                                ModelDiagnosticCategory.NEURAL_ACTIVE
+                            } else {
+                                ModelDiagnosticCategory.READY_STANDBY_DISK
+                            },
                             lastError = null
                         )
                     }
@@ -400,6 +577,14 @@ class LocalModelManager(
                 is ModelAssetProbe.Unavailable -> initialProbe.reason
                 is ModelAssetProbe.Available -> ""
             }
+            val friendlyMsg = when (initialProbe) {
+                is ModelAssetProbe.Pending ->
+                    "Play Asset Delivery pack '${manifest.playAssetPackName}' is not finished downloading ($unavailableReason)."
+                is ModelAssetProbe.Unavailable if initialProbe.isInaccessibleError ->
+                    "Bundled GGUF package detected or configured, but asset access failed ($unavailableReason)."
+                else ->
+                    "Offline model weights could not be found in this installation ($unavailableReason). Local knowledge mode active."
+            }
             _builtInModelState.update {
                 it.copy(
                     deliveryMethod = null,
@@ -407,7 +592,10 @@ class LocalModelManager(
                     status = ModelRuntimeStatus.UNAVAILABLE_DEGRADED,
                     provisionedBytes = 0L,
                     isChecksumVerified = null,
-                    lastError = "Built-in GGUF weights unavailable ($unavailableReason); Degraded Local Knowledge Mode active."
+                    activeSourceImpl = activeImpl,
+                    discoveryDetail = traceDetail,
+                    diagnosticCategory = probeCategory,
+                    lastError = friendlyMsg
                 )
             }
             return null
@@ -420,6 +608,9 @@ class LocalModelManager(
                     deliveryMethod = availableProbe.deliveryMethod,
                     sourceDetail = availableProbe.detail,
                     status = ModelRuntimeStatus.ERROR,
+                    activeSourceImpl = activeImpl,
+                    discoveryDetail = traceDetail,
+                    diagnosticCategory = ModelDiagnosticCategory.INSUFFICIENT_STORAGE,
                     lastError = storageMsg
                 )
             }
@@ -431,6 +622,9 @@ class LocalModelManager(
                 deliveryMethod = availableProbe.deliveryMethod,
                 sourceDetail = availableProbe.detail,
                 status = ModelRuntimeStatus.PROVISIONING,
+                activeSourceImpl = activeImpl,
+                discoveryDetail = traceDetail,
+                diagnosticCategory = ModelDiagnosticCategory.EXTRACTION_IN_PROGRESS,
                 lastError = null
             )
         }
@@ -461,14 +655,29 @@ class LocalModelManager(
                         status = ModelRuntimeStatus.ERROR,
                         provisionedBytes = 0L,
                         isChecksumVerified = false,
+                        diagnosticCategory = ModelDiagnosticCategory.RUNTIME_LOAD_FAILURE,
                         lastError = "Blocked by ATLAS Emergency Stop: discarded extracted model before promotion."
                     )
                 }
                 return null
             }
 
-            // Validate extracted .part payload strictly BEFORE atomic promotion to targetFile
+            // Transition explicitly to VERIFYING before size, GGUF v3 header, and SHA-256 verification
             val partLen = partFile.length()
+            _builtInModelState.update {
+                it.copy(
+                    deliveryMethod = availableProbe.deliveryMethod,
+                    sourceDetail = availableProbe.detail,
+                    status = ModelRuntimeStatus.VERIFYING,
+                    provisionedBytes = partLen,
+                    activeSourceImpl = activeImpl,
+                    discoveryDetail = traceDetail,
+                    diagnosticCategory = ModelDiagnosticCategory.VERIFICATION_IN_PROGRESS,
+                    lastError = null
+                )
+            }
+
+            // Validate extracted .part payload strictly BEFORE atomic promotion to targetFile
             val header = inspectGgufHeader(partFile)
             val headerFailure = validateParsedHeader(header)
             val hash = calculateSha256(partFile)
@@ -495,6 +704,7 @@ class LocalModelManager(
                         tensorCount = header.tensorCount,
                         contextLength = header.contextLength,
                         detectedArchitecture = header.architecture ?: it.architecture,
+                        diagnosticCategory = ModelDiagnosticCategory.CHECKSUM_MISMATCH,
                         lastError = failureReason
                     )
                 }
@@ -538,6 +748,9 @@ class LocalModelManager(
                     tensorCount = header.tensorCount,
                     contextLength = header.contextLength,
                     detectedArchitecture = header.architecture ?: it.architecture,
+                    activeSourceImpl = activeImpl,
+                    discoveryDetail = traceDetail,
+                    diagnosticCategory = ModelDiagnosticCategory.READY_STANDBY_DISK,
                     lastError = null
                 )
             }
@@ -556,6 +769,7 @@ class LocalModelManager(
                     status = ModelRuntimeStatus.ERROR,
                     provisionedBytes = if (targetFile.exists()) targetFile.length() else 0L,
                     isChecksumVerified = false,
+                    diagnosticCategory = ModelDiagnosticCategory.MODEL_PACKAGED_INACCESSIBLE,
                     lastError = err
                 )
             }
@@ -574,7 +788,11 @@ class LocalModelManager(
                 }
                 val blockedMsg = "Blocked by ATLAS Emergency Stop: local GGUF load refused."
                 _builtInModelState.update {
-                    it.copy(status = ModelRuntimeStatus.ERROR, lastError = blockedMsg)
+                    it.copy(
+                        status = ModelRuntimeStatus.ERROR,
+                        diagnosticCategory = ModelDiagnosticCategory.RUNTIME_LOAD_FAILURE,
+                        lastError = blockedMsg
+                    )
                 }
                 return@withContext ModelLoadResult(
                     success = false,
@@ -586,8 +804,9 @@ class LocalModelManager(
             }
 
             val file = ensureModelProvisioned(verifyHash = true)
-            if (file == null || !file.exists()) {
-                val msg = _builtInModelState.value.lastError ?: "Built-in model weights unavailable."
+            val provisionedState = _builtInModelState.value
+            if (file == null || !file.exists() || provisionedState.isChecksumVerified != true) {
+                val msg = provisionedState.lastError ?: "Built-in model weights could not be verified."
                 return@withContext ModelLoadResult(
                     success = false,
                     modelName = manifest.displayName,
@@ -603,7 +822,11 @@ class LocalModelManager(
                 }
                 val blockedMsg = "Blocked by ATLAS Emergency Stop before runtime activation."
                 _builtInModelState.update {
-                    it.copy(status = ModelRuntimeStatus.ERROR, lastError = blockedMsg)
+                    it.copy(
+                        status = ModelRuntimeStatus.ERROR,
+                        diagnosticCategory = ModelDiagnosticCategory.RUNTIME_LOAD_FAILURE,
+                        lastError = blockedMsg
+                    )
                 }
                 return@withContext ModelLoadResult(
                     success = false,
@@ -617,7 +840,11 @@ class LocalModelManager(
             val (compatOk, compatMsg) = checkHardwareCompatibility()
             if (!runtime.isNativeAbiSupported()) {
                 _builtInModelState.update {
-                    it.copy(status = ModelRuntimeStatus.UNAVAILABLE_DEGRADED, lastError = compatMsg)
+                    it.copy(
+                        status = ModelRuntimeStatus.ERROR,
+                        diagnosticCategory = ModelDiagnosticCategory.RUNTIME_LOAD_FAILURE,
+                        lastError = compatMsg
+                    )
                 }
                 return@withContext ModelLoadResult(
                     success = false,
@@ -628,7 +855,12 @@ class LocalModelManager(
                 )
             }
 
-            _builtInModelState.update { it.copy(status = ModelRuntimeStatus.LOADING, lastError = null) }
+            _builtInModelState.update {
+                it.copy(
+                    status = ModelRuntimeStatus.LOADING,
+                    lastError = null
+                )
+            }
             val clampedPreferred = preferredContextSize.coerceIn(
                 LocalGgufRuntime.MIN_CONTEXT_SIZE,
                 LocalGgufRuntime.MAX_CONTEXT_SIZE
@@ -636,7 +868,7 @@ class LocalModelManager(
             val contextSize = if (compatOk) clampedPreferred else clampedPreferred.coerceAtMost(1024)
             val result = runtime.loadModel(file, contextSize = contextSize)
 
-            if (result.success) {
+            if (result.success && runtime.isModelLoaded) {
                 _builtInModelState.update {
                     it.copy(
                         status = ModelRuntimeStatus.LOADED_ACTIVE,
@@ -644,18 +876,28 @@ class LocalModelManager(
                         measuredMemoryBeforeMb = result.memoryBeforeMb,
                         measuredMemoryAfterMb = result.memoryAfterMb,
                         measuredMemoryIncreaseMb = result.memoryUsedMb,
+                        diagnosticCategory = ModelDiagnosticCategory.NEURAL_ACTIVE,
                         lastError = null
                     )
                 }
+                result
             } else {
+                val err = result.errorMessage ?: "Local llama.cpp runtime did not initialize for ${file.name}."
                 _builtInModelState.update {
                     it.copy(
                         status = ModelRuntimeStatus.ERROR,
-                        lastError = result.errorMessage
+                        diagnosticCategory = ModelDiagnosticCategory.RUNTIME_LOAD_FAILURE,
+                        lastError = err
                     )
                 }
+                ModelLoadResult(
+                    success = false,
+                    modelName = manifest.displayName,
+                    loadTimeMs = result.loadTimeMs,
+                    memoryUsedMb = 0L,
+                    errorMessage = err
+                )
             }
-            result
         }
 
     fun unloadActiveModel() {
@@ -673,7 +915,8 @@ class LocalModelManager(
         _builtInModelState.update { current ->
             if (!runtime.isModelLoaded) current
             else current.copy(
-                status = if (isGenerating) ModelRuntimeStatus.ACTIVELY_GENERATING else ModelRuntimeStatus.LOADED_ACTIVE
+                status = if (isGenerating) ModelRuntimeStatus.ACTIVELY_GENERATING else ModelRuntimeStatus.LOADED_ACTIVE,
+                diagnosticCategory = ModelDiagnosticCategory.NEURAL_ACTIVE
             )
         }
     }
