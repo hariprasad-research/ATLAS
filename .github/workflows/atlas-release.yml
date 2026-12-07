@@ -836,6 +836,14 @@ jobs:
           java-version: "21"
           cache: gradle
 
+      - name: Step 5a - Cache Robolectric runtime artifacts
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: ${{ runner.os }}-robolectric-sdk-${{ hashFiles('gradle/libs.versions.toml', 'app/build.gradle.kts') }}
+          restore-keys: |
+            ${{ runner.os }}-robolectric-sdk-
+
       - name: Step 5b - Validate Gradle wrapper, Android SDK build-tools & prepare signing keystore
         id: build_env
         env:
@@ -995,13 +1003,177 @@ jobs:
 
           echo "Prepared Android build environment (build-tools: ${BUILD_TOOLS_DIR}, variant: ${BUILD_VARIANT}, signing_mode: ${SIGNING_MODE})."
 
+      - name: Step 5c - Resolve Gradle & Robolectric dependencies with bounded retry
+        env:
+          TMP_WORK_DIR: ${{ runner.temp }}/atlas-release
+          BUILD_VARIANT: ${{ steps.repo_check.outputs.build_variant }}
+          VERSION_NAME: ${{ steps.repo_check.outputs.version_name }}
+          VERSION_CODE: ${{ steps.repo_check.outputs.version_code }}
+          KEYSTORE_PATH: ${{ steps.build_env.outputs.keystore_path }}
+          STORE_PASSWORD: ${{ secrets.ATLAS_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ATLAS_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$TMP_WORK_DIR"
+
+          cat << 'PYEOF' > "$TMP_WORK_DIR/gradle_retry.py"
+          import argparse
+          import random
+          import re
+          import subprocess
+          import sys
+          import time
+
+          TRANSIENT_DEP_PATTERNS = [
+              re.compile(r"Received status code (?:429|500|502|503|504) from server", re.IGNORECASE),
+              re.compile(r"Server returned HTTP response code:\s*(?:429|500|502|503|504)\b", re.IGNORECASE),
+              re.compile(
+                  r"\bHTTP\s+(?:429|500|502|503|504)\b(?:\s*:|\s+Too Many Requests|\s+Internal Server Error|\s+Bad Gateway|\s+Service Unavailable|\s+Gateway Timeout)?",
+                  re.IGNORECASE,
+              ),
+              re.compile(r"Too Many Requests", re.IGNORECASE),
+              re.compile(r"Could not (?:GET|HEAD)\s+'?https?://", re.IGNORECASE),
+              re.compile(r"Could not get resource\s+'?https?://", re.IGNORECASE),
+              re.compile(r"Could not transfer artifact\b", re.IGNORECASE),
+              re.compile(r"org\.gradle\.api\.resources\.ResourceException", re.IGNORECASE),
+              re.compile(
+                  r"(?:SocketTimeoutException|ConnectException|UnknownHostException|SSLHandshakeException|EOFException)",
+                  re.IGNORECASE,
+              ),
+              re.compile(
+                  r"(?:Read timed out|Connect timed out|Connection reset|Remote host terminated the handshake)",
+                  re.IGNORECASE,
+              ),
+          ]
+
+
+          def is_transient_dependency_failure(output_text: str) -> bool:
+              return any(pattern.search(output_text) for pattern in TRANSIENT_DEP_PATTERNS)
+
+
+          def run_with_retry(cmd, max_attempts: int, base_delay: float) -> int:
+              if max_attempts < 1:
+                  raise ValueError(f"max_attempts must be >= 1, got {max_attempts}")
+              for attempt in range(1, max_attempts + 1):
+                  captured_lines = []
+                  proc = subprocess.Popen(
+                      cmd,
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.STDOUT,
+                      text=True,
+                      bufsize=1,
+                  )
+                  assert proc.stdout is not None
+                  for line in proc.stdout:
+                      sys.stdout.write(line)
+                      sys.stdout.flush()
+                      captured_lines.append(line)
+                  rc = proc.wait()
+                  if rc == 0:
+                      return 0
+
+                  output_text = "".join(captured_lines)
+                  transient = is_transient_dependency_failure(output_text)
+                  if not transient:
+                      print(
+                          f"::error::Gradle command failed on attempt {attempt}/{max_attempts} with a non-transient error (exit code {rc}); not retrying.",
+                          file=sys.stderr,
+                      )
+                      return rc
+
+                  if attempt >= max_attempts:
+                      print(
+                          f"::error::Transient dependency-resolution or repository error persisted after {max_attempts} attempts (Maven Central / remote repository unavailable; exit code {rc}).",
+                          file=sys.stderr,
+                      )
+                      return rc
+
+                  delay = base_delay * (2 ** (attempt - 1)) + random.uniform(0.0, 5.0)
+                  print(
+                      f"::warning::Transient dependency-resolution error detected (attempt {attempt}/{max_attempts}, exit code {rc}); retrying in {delay:.1f}s...",
+                      file=sys.stderr,
+                  )
+                  time.sleep(delay)
+              return 1
+
+
+          def main() -> int:
+              parser = argparse.ArgumentParser()
+              parser.add_argument("--max-attempts", type=int, default=4)
+              parser.add_argument("--base-delay", type=float, default=15.0)
+              parser.add_argument("cmd", nargs=argparse.REMAINDER)
+              args = parser.parse_args()
+              cmd = args.cmd[1:] if args.cmd and args.cmd[0] == "--" else args.cmd
+              if not cmd:
+                  print("::error::No command supplied to gradle_retry.py", file=sys.stderr)
+                  return 2
+              return run_with_retry(cmd, args.max_attempts, args.base_delay)
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PYEOF
+          chmod 0755 "$TMP_WORK_DIR/gradle_retry.py"
+
+          cat << 'KEOF' > "$TMP_WORK_DIR/warm-deps.init.gradle.kts"
+          allprojects {
+              afterEvaluate {
+                  if (path == ":app") {
+                      tasks.register("atlasWarmDependencies") {
+                          doLast {
+                              val unitTestTask = tasks.named(
+                                  "testDebugUnitTest",
+                                  org.gradle.api.tasks.testing.Test::class.java
+                              ).get()
+                              val runtimeFiles = unitTestTask.classpath.files
+                              val hasNativeRuntime = runtimeFiles.any {
+                                  it.name.contains("nativeruntime-dist-compat")
+                              }
+                              check(hasNativeRuntime) {
+                                  "Expected org.robolectric:nativeruntime-dist-compat in testDebugUnitTest classpath"
+                              }
+                              println(
+                                  "Resolved testDebugUnitTest classpath (${runtimeFiles.size} entries; nativeruntime-dist-compat verified)."
+                              )
+                          }
+                      }
+                  }
+              }
+          }
+          KEOF
+
+          EXTRA_TASKS=()
+          if [ "$BUILD_VARIANT" = "release" ]; then
+            EXTRA_TASKS=(:app:checkReleaseAarMetadata :app:compileReleaseKotlin)
+          fi
+
+          python3 "$TMP_WORK_DIR/gradle_retry.py" --max-attempts 4 --base-delay 15 -- \
+            ./gradlew \
+            -I "$TMP_WORK_DIR/warm-deps.init.gradle.kts" \
+            :app:compileDebugUnitTestKotlin \
+            :app:atlasWarmDependencies \
+            ${EXTRA_TASKS[@]+"${EXTRA_TASKS[@]}"} \
+            -PenablePlayAssetDelivery=false \
+            -PatlasVersionName="${VERSION_NAME}" \
+            -PatlasVersionCode="${VERSION_CODE}" \
+            -Dorg.gradle.internal.http.connectionTimeout=60000 \
+            -Dorg.gradle.internal.http.socketTimeout=120000 \
+            -Dorg.gradle.internal.repository.max.tentatives=5 \
+            -Dorg.gradle.internal.repository.initial.backoff=2000 \
+            --max-workers=1 \
+            --no-daemon \
+            --no-configuration-cache \
+            --console=plain
+
       - name: Step 6a - Run unbundled & Stage D fallback unit tests (before GGUF asset staging)
         env:
+          TMP_WORK_DIR: ${{ runner.temp }}/atlas-release
           VERSION_NAME: ${{ steps.repo_check.outputs.version_name }}
           VERSION_CODE: ${{ steps.repo_check.outputs.version_code }}
         run: |
           set -euo pipefail
-          ./gradlew :app:testDebugUnitTest \
+          python3 "$TMP_WORK_DIR/gradle_retry.py" --max-attempts 4 --base-delay 15 -- \
+            ./gradlew :app:testDebugUnitTest \
             --tests "com.example.AtlasNavigationAndProfileTest" \
             --tests "com.example.DatabaseMigrationTest" \
             --tests "com.example.ExampleUnitTest" \
@@ -1014,6 +1186,10 @@ jobs:
             -PenablePlayAssetDelivery=false \
             -PatlasVersionName="${VERSION_NAME}" \
             -PatlasVersionCode="${VERSION_CODE}" \
+            -Dorg.gradle.internal.http.connectionTimeout=60000 \
+            -Dorg.gradle.internal.http.socketTimeout=120000 \
+            -Dorg.gradle.internal.repository.max.tentatives=5 \
+            -Dorg.gradle.internal.repository.initial.backoff=2000 \
             --max-workers=2 \
             --no-daemon \
             --no-configuration-cache \
@@ -1022,6 +1198,7 @@ jobs:
 
       - name: Step 6b - Stage verified GGUF into APK assets and run bundled PostMigrationValidationTest
         env:
+          TMP_WORK_DIR: ${{ runner.temp }}/atlas-release
           STAGED_MODEL_PATH: ${{ steps.model_verify.outputs.staged_model_path }}
           ASSET_PATH: ${{ steps.manifest_check.outputs.asset_path }}
           EXPECTED_SIZE: ${{ steps.manifest_check.outputs.expected_size }}
@@ -1060,11 +1237,16 @@ jobs:
           print(f"Verified staged APK asset at {dest}: {actual_size} bytes, SHA-256={actual_sha}")
           PYEOF
 
-          ./gradlew :app:testDebugUnitTest \
+          python3 "$TMP_WORK_DIR/gradle_retry.py" --max-attempts 4 --base-delay 15 -- \
+            ./gradlew :app:testDebugUnitTest \
             --tests "com.example.PostMigrationValidationTest" \
             -PenablePlayAssetDelivery=false \
             -PatlasVersionName="${VERSION_NAME}" \
             -PatlasVersionCode="${VERSION_CODE}" \
+            -Dorg.gradle.internal.http.connectionTimeout=60000 \
+            -Dorg.gradle.internal.http.socketTimeout=120000 \
+            -Dorg.gradle.internal.repository.max.tentatives=5 \
+            -Dorg.gradle.internal.repository.initial.backoff=2000 \
             --max-workers=2 \
             --no-daemon \
             --no-configuration-cache \
@@ -1074,6 +1256,7 @@ jobs:
       - name: Step 7 - Build standalone APK (without Play Asset Delivery)
         id: apk_build
         env:
+          TMP_WORK_DIR: ${{ runner.temp }}/atlas-release
           GRADLE_TASK: ${{ steps.repo_check.outputs.gradle_task }}
           BUILD_VARIANT: ${{ steps.repo_check.outputs.build_variant }}
           VERSION_NAME: ${{ steps.repo_check.outputs.version_name }}
@@ -1083,10 +1266,15 @@ jobs:
           KEY_PASSWORD: ${{ secrets.ATLAS_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          ./gradlew "${GRADLE_TASK}" \
+          python3 "$TMP_WORK_DIR/gradle_retry.py" --max-attempts 4 --base-delay 15 -- \
+            ./gradlew "${GRADLE_TASK}" \
             -PenablePlayAssetDelivery=false \
             -PatlasVersionName="${VERSION_NAME}" \
             -PatlasVersionCode="${VERSION_CODE}" \
+            -Dorg.gradle.internal.http.connectionTimeout=60000 \
+            -Dorg.gradle.internal.http.socketTimeout=120000 \
+            -Dorg.gradle.internal.repository.max.tentatives=5 \
+            -Dorg.gradle.internal.repository.initial.backoff=2000 \
             --max-workers=2 \
             --no-daemon \
             --no-configuration-cache \
