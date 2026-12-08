@@ -447,14 +447,14 @@ jobs:
       - name: Step 3a - Cache verified SmolLM2 360M GGUF artifact outside Git
         uses: actions/cache@v4
         with:
-          path: ~/.cache/atlas/models
+          path: ${{ runner.temp }}/atlas-model-cache
           key: atlas-gguf-${{ hashFiles('config/atlas-model-manifest.json') }}
 
       - name: Step 3 & 4 - Retrieve pinned GGUF artifact & verify SHA-256, size, and GGUF v3 structure
         id: model_verify
         env:
           TMP_WORK_DIR: ${{ runner.temp }}/atlas-release
-          ATLAS_MODEL_CACHE_DIR: ${{ env.HOME }}/.cache/atlas/models
+          ATLAS_MODEL_CACHE_DIR: ${{ runner.temp }}/atlas-model-cache
           PINNED_URL: ${{ steps.manifest_check.outputs.pinned_url }}
           MODEL_FILENAME: ${{ steps.manifest_check.outputs.filename }}
           EXPECTED_SIZE: ${{ steps.manifest_check.outputs.expected_size }}
@@ -464,7 +464,45 @@ jobs:
           EXPECTED_CTX: ${{ steps.manifest_check.outputs.context_length }}
         run: |
           set -euo pipefail
-          mkdir -p "$TMP_WORK_DIR" "$ATLAS_MODEL_CACHE_DIR"
+          echo "=== Runner Path & Permission Diagnostics ==="
+          echo "whoami: $(whoami)"
+          echo "pwd: $(pwd)"
+          echo "HOME: ${HOME:-<unset>}"
+          echo "RUNNER_TEMP: ${RUNNER_TEMP:-<unset>}"
+          echo "GITHUB_WORKSPACE: ${GITHUB_WORKSPACE:-<unset>}"
+          echo "TMP_WORK_DIR: ${TMP_WORK_DIR}"
+          echo "ATLAS_MODEL_CACHE_DIR: ${ATLAS_MODEL_CACHE_DIR}"
+
+          if [ -z "${RUNNER_TEMP:-}" ]; then
+            echo "::error::RUNNER_TEMP is unset; refusing to create cache or temporary directories."
+            exit 1
+          fi
+
+          for target_dir in "$TMP_WORK_DIR" "$ATLAS_MODEL_CACHE_DIR"; do
+            case "$target_dir" in
+              ""|"/"|"/usr"|"/usr/"*|"/opt"|"/opt/"*|"/root"|"/root/"*|/.cache|/.cache/*)
+                echo "::error::Refusing invalid or protected target directory: '$target_dir'"
+                exit 1
+                ;;
+            esac
+            parent_dir="$(dirname "$target_dir")"
+            if [ -e "$target_dir" ]; then
+              ls -ld "$target_dir"
+              if [ ! -d "$target_dir" ] || [ ! -w "$target_dir" ]; then
+                echo "::error::Existing target path is not a writable directory: $target_dir"
+                exit 1
+              fi
+            else
+              ls -ld "$parent_dir" || true
+              if [ ! -d "$parent_dir" ] || [ ! -w "$parent_dir" ]; then
+                echo "::error::Parent directory does not exist or is not writable: $parent_dir"
+                exit 1
+              fi
+            fi
+            mkdir -p "$target_dir"
+            ls -ld "$target_dir"
+          done
+          echo "model_cache_dir=${ATLAS_MODEL_CACHE_DIR}" >> "$GITHUB_OUTPUT"
           python3 - << 'PYEOF'
           import bisect
           import hashlib
@@ -1186,7 +1224,7 @@ jobs:
             :app:atlasWarmDependencies \
             ${EXTRA_TASKS[@]+"${EXTRA_TASKS[@]}"} \
             -PenablePlayAssetDelivery=false \
-            -PatlasModelCacheDir="${HOME}/.cache/atlas/models" \
+            -PatlasModelCacheDir="${{ steps.model_verify.outputs.model_cache_dir }}" \
             -PatlasVersionName="${VERSION_NAME}" \
             -PatlasVersionCode="${VERSION_CODE}" \
             -Dorg.gradle.internal.http.connectionTimeout=60000 \
@@ -1201,7 +1239,7 @@ jobs:
       - name: Step 6 - Automatically provision GGUF via Gradle and run full unit test suite
         env:
           TMP_WORK_DIR: ${{ runner.temp }}/atlas-release
-          ATLAS_MODEL_CACHE_DIR: ${{ env.HOME }}/.cache/atlas/models
+          ATLAS_MODEL_CACHE_DIR: ${{ steps.model_verify.outputs.model_cache_dir }}
           VERSION_NAME: ${{ steps.repo_check.outputs.version_name }}
           VERSION_CODE: ${{ steps.repo_check.outputs.version_code }}
         run: |
@@ -1226,7 +1264,7 @@ jobs:
         id: apk_build
         env:
           TMP_WORK_DIR: ${{ runner.temp }}/atlas-release
-          ATLAS_MODEL_CACHE_DIR: ${{ env.HOME }}/.cache/atlas/models
+          ATLAS_MODEL_CACHE_DIR: ${{ steps.model_verify.outputs.model_cache_dir }}
           GRADLE_TASK: ${{ steps.repo_check.outputs.gradle_task }}
           BUILD_VARIANT: ${{ steps.repo_check.outputs.build_variant }}
           VERSION_NAME: ${{ steps.repo_check.outputs.version_name }}
