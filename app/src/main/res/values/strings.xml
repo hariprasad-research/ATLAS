@@ -16,4 +16,8 @@
     <string name="chat_copy_response_desc">Copy response</string>
     <string name="chat_copied_feedback">Copied</string>
     <string name="chat_speak_response_desc">Read response aloud</string>
+    <string name="backup_conversation_title">Backup Conversation</string>
+    <string name="backup_conversation_button">Backup Conversation (.json)</string>
+    <string name="backup_open_file_button">Load JSON Backup File</string>
+    <string name="backup_save_archive_button">Save Archive to File (.json)</string>
 </resources>

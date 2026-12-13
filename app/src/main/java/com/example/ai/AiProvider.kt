@@ -11,6 +11,7 @@ data class GenerationRequest(
     val systemPromptOverride: String? = null,
     val temperature: Float = 0.7f,
     val maxTokens: Int = 256,
+    val contextSize: Int = 2048,
     val interactionMode: String = "SEARCH"
 )
 

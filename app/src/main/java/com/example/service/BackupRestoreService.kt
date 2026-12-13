@@ -19,6 +19,9 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.UUID
 
 data class BackupMetadata(
@@ -298,10 +301,105 @@ class BackupRestoreService(private val database: AppDatabase) {
         root.toString(2)
     }
 
+    suspend fun createConversationBackupJson(conversationId: String): String = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val conversation = database.conversationDao().getConversationById(conversationId)
+            ?: throw IllegalArgumentException("Conversation '$conversationId' was not found.")
+        val messages = database.messageDao().getMessagesList(conversationId)
+
+        val messagesArray = JSONArray()
+        for (m in messages) {
+            messagesArray.put(
+                JSONObject().apply {
+                    put("id", m.id)
+                    put("role", m.role)
+                    put("content", m.content)
+                    put("timestamp", formatIsoTimestamp(m.timestamp))
+                    put("operating_mode", m.operatingMode)
+                    put("provider_used", m.providerUsed)
+                    put("is_online", m.isOnline)
+                    put("confidence", m.confidence.toDouble())
+                    val sourcesArray = runCatching { JSONArray(m.sourcesJson) }.getOrNull() ?: JSONArray()
+                    put("sources", sourcesArray)
+                }
+            )
+        }
+
+        val conversationJson = JSONObject().apply {
+            put("id", conversation.id)
+            put("title", conversation.title)
+            put("created_at", formatIsoTimestamp(conversation.createdAt))
+            put("updated_at", formatIsoTimestamp(conversation.updatedAt))
+            put("active_mode", conversation.activeMode)
+            put("is_archived", conversation.isArchived)
+            put("message_count", messages.size)
+            put("messages", messagesArray)
+        }
+
+        assertNoSecretLeakage(conversationJson)
+        val payloadSha256 = sha256Hex(canonicalJson(JSONObject(conversationJson.toString())))
+
+        val root = JSONObject().apply {
+            put("schema_version", CURRENT_CONVERSATION_SCHEMA_VERSION)
+            put("format", FORMAT_CONVERSATION_BACKUP)
+            put("exported_at", formatIsoTimestamp(now))
+            put("source_platform", "ANDROID")
+            put("payload_sha256", payloadSha256)
+            put("conversation", conversationJson)
+        }
+
+        database.backupHistoryDao().insertHistory(
+            BackupHistoryEntity(
+                operationType = "CONVERSATION_JSON_EXPORT",
+                archiveFormat = FORMAT_CONVERSATION_BACKUP,
+                schemaVersion = CURRENT_CONVERSATION_SCHEMA_VERSION,
+                status = "SUCCESS",
+                recordSummaryJson = JSONObject().apply {
+                    put("conversationId", conversation.id)
+                    put("title", conversation.title)
+                    put("messages", messages.size)
+                }.toString(),
+                checksumSha256 = payloadSha256,
+                timestamp = now
+            )
+        )
+
+        root.toString(2)
+    }
+
     suspend fun inspectBackup(jsonString: String): BackupMetadata? = withContext(Dispatchers.IO) {
         try {
             val root = JSONObject(jsonString)
             val format = root.optString("format")
+
+            if (format == FORMAT_CONVERSATION_BACKUP || (format.isBlank() && root.has("schema_version") && root.has("conversation"))) {
+                val schemaVersion = root.optInt("schema_version", 0)
+                if (schemaVersion < 1 || schemaVersion > CURRENT_CONVERSATION_SCHEMA_VERSION) {
+                    return@withContext null
+                }
+                val convObj = root.optJSONObject("conversation") ?: return@withContext null
+                if (convObj.optString("id").isBlank()) return@withContext null
+                val msgArray = convObj.optJSONArray("messages") ?: return@withContext null
+                val expectedSha = root.optString("payload_sha256").takeIf { it.isNotBlank() }
+                val checksumValid = if (expectedSha != null) {
+                    sha256Hex(canonicalJson(convObj)).equals(expectedSha, ignoreCase = true)
+                } else {
+                    true
+                }
+                val exportedAt = parseTimestampMillis(root.opt("exported_at"), System.currentTimeMillis())
+                return@withContext BackupMetadata(
+                    format = FORMAT_CONVERSATION_BACKUP,
+                    version = schemaVersion,
+                    exportTimestamp = exportedAt,
+                    conversationCount = 1,
+                    messageCount = msgArray.length(),
+                    memoryCount = 0,
+                    knowledgeCount = 0,
+                    researchCount = 0,
+                    checksumValid = checksumValid
+                )
+            }
+
             if (format != FORMAT_ATLAS_ARCHIVE && format != FORMAT_LEGACY_MOUSE_ARCHIVE) {
                 return@withContext null
             }
@@ -360,6 +458,11 @@ class BackupRestoreService(private val database: AppDatabase) {
         try {
             val root = JSONObject(jsonString)
             val format = root.optString("format")
+
+            if (format == FORMAT_CONVERSATION_BACKUP || (format.isBlank() && root.has("schema_version") && root.has("conversation"))) {
+                return@withContext restoreSingleConversationBackup(root, clearExisting, now)
+            }
+
             if (format != FORMAT_ATLAS_ARCHIVE && format != FORMAT_LEGACY_MOUSE_ARCHIVE) {
                 return@withContext false
             }
@@ -718,16 +821,149 @@ class BackupRestoreService(private val database: AppDatabase) {
         }
     }
 
+    private suspend fun restoreSingleConversationBackup(
+        root: JSONObject,
+        clearExisting: Boolean,
+        now: Long
+    ): Boolean {
+        val schemaVersion = root.optInt("schema_version", 0)
+        if (schemaVersion < 1 || schemaVersion > CURRENT_CONVERSATION_SCHEMA_VERSION) {
+            return false
+        }
+        val convObj = root.optJSONObject("conversation") ?: return false
+        val convId = convObj.optString("id").takeIf { it.isNotBlank() } ?: return false
+        val msgArray = convObj.optJSONArray("messages") ?: return false
+
+        val expectedSha = root.optString("payload_sha256").takeIf { it.isNotBlank() }
+        if (expectedSha != null) {
+            val actualSha = sha256Hex(canonicalJson(convObj))
+            if (!actualSha.equals(expectedSha, ignoreCase = true)) {
+                database.backupHistoryDao().insertHistory(
+                    BackupHistoryEntity(
+                        operationType = "CONVERSATION_JSON_IMPORT",
+                        archiveFormat = FORMAT_CONVERSATION_BACKUP,
+                        schemaVersion = schemaVersion,
+                        resolutionMode = if (clearExisting) "REPLACE" else "MERGE",
+                        status = "FAILED",
+                        checksumSha256 = expectedSha,
+                        errorMessage = "Conversation backup SHA-256 mismatch.",
+                        timestamp = now
+                    )
+                )
+                return false
+            }
+        }
+
+        database.withTransaction {
+            if (clearExisting) {
+                database.messageDao().deleteAll()
+                database.conversationDao().deleteAll()
+                database.memoryDao().deleteAll()
+                database.knowledgeDao().deleteAll()
+                database.researchDao().deleteAll()
+                database.toolConnectionDao().deleteAll()
+                database.deviceRegistryDao().deleteAll()
+                database.attachmentDao().deleteAll()
+            } else {
+                // Ensure the restored conversation snapshot reflects exact backup message state without duplicates
+                database.messageDao().deleteMessagesForConversation(convId)
+            }
+
+            val createdAt = parseTimestampMillis(convObj.opt("created_at"), now)
+            val updatedAt = parseTimestampMillis(convObj.opt("updated_at"), now)
+            database.conversationDao().insertConversation(
+                ConversationEntity(
+                    id = convId,
+                    title = convObj.optString("title", "Restored Conversation"),
+                    createdAt = createdAt,
+                    updatedAt = updatedAt,
+                    activeMode = convObj.optString("active_mode", "SEARCH"),
+                    isArchived = convObj.optBoolean("is_archived", false)
+                )
+            )
+
+            for (i in 0 until msgArray.length()) {
+                val obj = msgArray.getJSONObject(i)
+                val sourcesJson = obj.optJSONArray("sources")?.toString()
+                    ?: obj.optString("sourcesJson", "[]")
+                database.messageDao().insertMessage(
+                    MessageEntity(
+                        id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
+                        conversationId = convId,
+                        role = obj.getString("role"),
+                        content = obj.getString("content"),
+                        providerUsed = obj.optString("provider_used", obj.optString("providerUsed", "ATLAS Core AI")),
+                        isOnline = obj.optBoolean("is_online", obj.optBoolean("isOnline", false)),
+                        timestamp = parseTimestampMillis(obj.opt("timestamp"), createdAt + i),
+                        sourcesJson = sourcesJson,
+                        confidence = obj.optDouble("confidence", 1.0).toFloat(),
+                        operatingMode = obj.optString("operating_mode", obj.optString("operatingMode", "SEARCH")),
+                        attachmentIdsJson = obj.optString("attachmentIdsJson", "[]")
+                    )
+                )
+            }
+
+            database.securityDao().insertAuditLog(
+                SecurityAuditEntity(
+                    action = "RESTORE_CONVERSATION_BACKUP",
+                    operatingMode = "INTELLIGENT",
+                    status = "AUTHORIZED",
+                    details = "Restored conversation '$convId' (${msgArray.length()} messages, schema v$schemaVersion)"
+                )
+            )
+
+            database.backupHistoryDao().insertHistory(
+                BackupHistoryEntity(
+                    id = UUID.randomUUID().toString(),
+                    operationType = "CONVERSATION_JSON_IMPORT",
+                    archiveFormat = FORMAT_CONVERSATION_BACKUP,
+                    schemaVersion = schemaVersion,
+                    resolutionMode = if (clearExisting) "REPLACE" else "MERGE",
+                    status = "SUCCESS",
+                    recordSummaryJson = JSONObject().apply {
+                        put("conversationId", convId)
+                        put("messages", msgArray.length())
+                    }.toString(),
+                    checksumSha256 = expectedSha,
+                    timestamp = now
+                )
+            )
+        }
+        return true
+    }
+
     companion object {
         const val FORMAT_ATLAS_ARCHIVE = "ATLAS_BACKUP_ARCHIVE"
         const val FORMAT_LEGACY_MOUSE_ARCHIVE = "MOUSE_BACKUP_ARCHIVE"
+        const val FORMAT_CONVERSATION_BACKUP = "ATLAS_CONVERSATION_BACKUP"
         const val CURRENT_ARCHIVE_VERSION = 2
         const val CURRENT_DB_SCHEMA_VERSION = 2
+        const val CURRENT_CONVERSATION_SCHEMA_VERSION = 1
 
         private val blockedSecretKeyPattern = Regex("(?i)(api_?key|secret|token|password|private_?key|credential)")
 
         fun isSafeExportablePrefKey(key: String): Boolean {
             return !blockedSecretKeyPattern.containsMatchIn(key)
+        }
+
+        fun suggestedConversationBackupFileName(
+            nowMillis: Long = System.currentTimeMillis(),
+            zoneId: ZoneId = ZoneId.systemDefault()
+        ): String {
+            val dateStr = DateTimeFormatter.ISO_LOCAL_DATE.withZone(zoneId).format(Instant.ofEpochMilli(nowMillis))
+            return "ATLAS_Conversation_${dateStr}.json"
+        }
+
+        fun formatIsoTimestamp(epochMillis: Long): String {
+            return DateTimeFormatter.ISO_INSTANT.format(Instant.ofEpochMilli(epochMillis))
+        }
+
+        fun parseTimestampMillis(value: Any?, fallback: Long): Long {
+            return when (value) {
+                is Number -> value.toLong()
+                is String -> runCatching { Instant.parse(value.trim()).toEpochMilli() }.getOrElse { fallback }
+                else -> fallback
+            }
         }
 
         private fun assertNoSecretLeakage(data: JSONObject) {

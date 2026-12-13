@@ -50,7 +50,8 @@ class MouseEngine(
         externalSources: List<String> = emptyList(),
         usedLiveWeb: Boolean = false,
         maxTokens: Int = 256,
-        temperature: Float = 0.7f
+        temperature: Float = 0.7f,
+        contextSize: Int = com.example.ai.runtime.LocalGgufRuntime.DEFAULT_CONTEXT_SIZE
     ): Flow<StreamingGenerationEvent> = flow {
         val trimmed = userText.trim()
         if (trimmed.isBlank()) {
@@ -80,6 +81,7 @@ class MouseEngine(
             operatingMode = interactionMode.name
         )
         database.messageDao().insertMessage(userMessage)
+        updateConversationMeta(conversationId, interactionMode, firstUserPrompt = trimmed)
 
         if (permissionGate.isEmergencyStopped()) {
             val blockedReply = "ATLAS Emergency Stop is currently engaged. All AI execution, tool access, and external requests are halted until released by the owner in Core Governance."
@@ -130,7 +132,7 @@ class MouseEngine(
             return@flow
         }
 
-        // 3. Gather Unified Mode Context + Conversation Window
+        // 3. Gather Unified Mode Context + Full Persisted Conversation History
         val (baseContextInfo, enabledConnId, connCount, devCount) = buildUnifiedModeContext(trimmed, interactionMode)
         val safeExternalContext = if (externalResearchContext.isNotBlank()) {
             com.example.service.WebContentSanitizer.stripPromptInjectionTokens(externalResearchContext)
@@ -142,64 +144,105 @@ class MouseEngine(
         } else {
             baseContextInfo
         }
-        val recentMessages = database.messageDao().getMessagesList(conversationId).takeLast(10).map {
+        val conversationHistory = database.messageDao().getMessagesList(conversationId).map {
             ChatMessage(role = it.role, content = it.content)
         }
 
         val genRequest = GenerationRequest(
-            messages = recentMessages,
+            messages = conversationHistory,
             contextInfo = contextInfo,
             temperature = temperature.coerceIn(0.0f, 1.5f),
             maxTokens = maxTokens.coerceIn(32, 1024),
+            contextSize = contextSize.coerceIn(
+                com.example.ai.runtime.LocalGgufRuntime.MIN_CONTEXT_SIZE,
+                com.example.ai.runtime.LocalGgufRuntime.MAX_CONTEXT_SIZE
+            ),
             interactionMode = interactionMode.name
         )
 
         var finalResult: GenerationResult? = null
-        localProvider.generateStreaming(genRequest).collect { event ->
-            when (event) {
-                is StreamingGenerationEvent.Token -> emit(event)
-                is StreamingGenerationEvent.Completed -> finalResult = event.result
+        var accumulatedStreamText = ""
+        var savedAssistantMessage = false
+
+        try {
+            localProvider.generateStreaming(genRequest).collect { event ->
+                when (event) {
+                    is StreamingGenerationEvent.Token -> {
+                        accumulatedStreamText = event.accumulatedText
+                        emit(event)
+                    }
+                    is StreamingGenerationEvent.Completed -> {
+                        finalResult = event.result
+                    }
+                }
             }
-        }
 
-        val genResult = finalResult ?: localProvider.generate(genRequest)
+            val genResult = finalResult ?: localProvider.generate(genRequest)
 
-        if (interactionMode != InteractionMode.SEARCH) {
-            logModeExecution(interactionMode, enabledConnId, trimmed, genResult.providerName, connCount, devCount)
-        }
+            if (interactionMode != InteractionMode.SEARCH) {
+                logModeExecution(interactionMode, enabledConnId, trimmed, genResult.providerName, connCount, devCount)
+            }
 
-        val finalContent = if (usedLiveWeb && !genResult.isGenuineNeuralInference && safeExternalContext.isNotBlank()) {
-            "${safeExternalContext.trim()}\n\n*(Compiled on-device from approved external web sources — Degraded Mode: Neural GGUF synthesis unavailable.)*"
-        } else {
-            genResult.content
-        }
-        val mergedSources = (externalSources + genResult.sourcesUsed).distinct()
-        val providerLabel = if (usedLiveWeb) "${genResult.providerName} + Live Web" else genResult.providerName
+            val finalContent = if (usedLiveWeb && !genResult.isGenuineNeuralInference && safeExternalContext.isNotBlank()) {
+                "${safeExternalContext.trim()}\n\n*(Compiled on-device from approved external web sources — Degraded Mode: Neural GGUF synthesis unavailable.)*"
+            } else {
+                genResult.content
+            }
+            val mergedSources = (externalSources + genResult.sourcesUsed).distinct()
+            val providerLabel = if (usedLiveWeb) "${genResult.providerName} + Live Web" else genResult.providerName
 
-        val assistantMessage = MessageEntity(
-            conversationId = conversationId,
-            role = "assistant",
-            content = finalContent,
-            providerUsed = providerLabel,
-            isOnline = false, // AI reasoning always remains local-only
-            timestamp = System.currentTimeMillis(),
-            sourcesJson = org.json.JSONArray(mergedSources).toString(),
-            confidence = genResult.confidence,
-            operatingMode = interactionMode.name
-        )
-        database.messageDao().insertMessage(assistantMessage)
-        updateConversationMeta(conversationId, interactionMode)
+            val assistantMessage = MessageEntity(
+                conversationId = conversationId,
+                role = "assistant",
+                content = finalContent,
+                providerUsed = providerLabel,
+                isOnline = false, // AI reasoning always remains local-only
+                timestamp = System.currentTimeMillis(),
+                sourcesJson = org.json.JSONArray(mergedSources).toString(),
+                confidence = genResult.confidence,
+                operatingMode = interactionMode.name
+            )
+            database.messageDao().insertMessage(assistantMessage)
+            savedAssistantMessage = true
+            updateConversationMeta(conversationId, interactionMode)
 
-        emit(
-            StreamingGenerationEvent.Completed(
-                genResult.copy(
-                    content = finalContent,
-                    providerName = providerLabel,
-                    isOnline = false,
-                    sourcesUsed = mergedSources
+            emit(
+                StreamingGenerationEvent.Completed(
+                    genResult.copy(
+                        content = finalContent,
+                        providerName = providerLabel,
+                        isOnline = false,
+                        sourcesUsed = mergedSources
+                    )
                 )
             )
-        )
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            if (!savedAssistantMessage) {
+                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                    val partial = finalResult?.content?.trim()?.takeIf { it.isNotBlank() }
+                        ?: accumulatedStreamText.trim().let { raw ->
+                            if (raw.isNotBlank()) "$raw\n\n*(Generation stopped by owner.)*"
+                            else "Generation stopped by owner."
+                        }
+                    val mergedSources = (externalSources + (finalResult?.sourcesUsed ?: listOf("Cancelled Generation"))).distinct()
+                    val assistantMessage = MessageEntity(
+                        conversationId = conversationId,
+                        role = "assistant",
+                        content = partial,
+                        providerUsed = finalResult?.providerName ?: localProvider.name,
+                        isOnline = false,
+                        timestamp = System.currentTimeMillis(),
+                        sourcesJson = org.json.JSONArray(mergedSources).toString(),
+                        confidence = 1.0f,
+                        operatingMode = interactionMode.name
+                    )
+                    database.messageDao().insertMessage(assistantMessage)
+                    savedAssistantMessage = true
+                    updateConversationMeta(conversationId, interactionMode)
+                }
+            }
+            throw ce
+        }
     }.flowOn(Dispatchers.IO)
 
     suspend fun processUserMessage(
@@ -207,7 +250,8 @@ class MouseEngine(
         userText: String,
         interactionMode: InteractionMode = InteractionMode.SEARCH,
         maxTokens: Int = 256,
-        temperature: Float = 0.7f
+        temperature: Float = 0.7f,
+        contextSize: Int = com.example.ai.runtime.LocalGgufRuntime.DEFAULT_CONTEXT_SIZE
     ): MessageEntity = withContext(Dispatchers.IO) {
         val trimmed = userText.trim()
         if (trimmed.isBlank()) {
@@ -233,6 +277,7 @@ class MouseEngine(
             operatingMode = interactionMode.name
         )
         database.messageDao().insertMessage(userMessage)
+        updateConversationMeta(conversationId, interactionMode, firstUserPrompt = trimmed)
 
         if (permissionGate.isEmergencyStopped()) {
             val blockedReply = "ATLAS Emergency Stop is currently engaged. All AI execution, tool access, and external requests are halted until released by the owner in Core Governance."
@@ -255,16 +300,20 @@ class MouseEngine(
         handleDirectMemoryCommand(conversationId, trimmed, interactionMode)?.let { return@withContext it }
 
         val (contextInfo, enabledConnId, connCount, devCount) = buildUnifiedModeContext(trimmed, interactionMode)
-        val recentMessages = database.messageDao().getMessagesList(conversationId).takeLast(10).map {
+        val conversationHistory = database.messageDao().getMessagesList(conversationId).map {
             ChatMessage(role = it.role, content = it.content)
         }
 
         val genResult = localProvider.generate(
             GenerationRequest(
-                messages = recentMessages,
+                messages = conversationHistory,
                 contextInfo = contextInfo,
                 temperature = temperature.coerceIn(0.0f, 1.5f),
                 maxTokens = maxTokens.coerceIn(32, 1024),
+                contextSize = contextSize.coerceIn(
+                    com.example.ai.runtime.LocalGgufRuntime.MIN_CONTEXT_SIZE,
+                    com.example.ai.runtime.LocalGgufRuntime.MAX_CONTEXT_SIZE
+                ),
                 interactionMode = interactionMode.name
             )
         )
@@ -435,15 +484,36 @@ class MouseEngine(
         }
     }
 
-    private suspend fun updateConversationMeta(conversationId: String, mode: InteractionMode) {
+    private suspend fun updateConversationMeta(
+        conversationId: String,
+        mode: InteractionMode,
+        firstUserPrompt: String? = null
+    ) {
         val conv = database.conversationDao().getConversationById(conversationId)
         if (conv != null) {
+            val isGenericTitle = conv.title.startsWith("Session ") ||
+                conv.title.startsWith("Conversation ") ||
+                conv.title == "New Conversation"
+            val updatedTitle = if (isGenericTitle && !firstUserPrompt.isNullOrBlank()) {
+                deriveConversationTitle(firstUserPrompt)
+            } else {
+                conv.title
+            }
             database.conversationDao().updateConversation(
                 conv.copy(
+                    title = updatedTitle,
                     updatedAt = System.currentTimeMillis(),
                     activeMode = mode.name
                 )
             )
         }
+    }
+
+    private fun deriveConversationTitle(prompt: String): String {
+        val singleLine = prompt.replace(Regex("\\s+"), " ").trim()
+        if (singleLine.length <= 44) return singleLine
+        val cut = singleLine.take(44)
+        val lastSpace = cut.lastIndexOf(' ')
+        return (if (lastSpace > 18) cut.substring(0, lastSpace) else cut).trimEnd() + "…"
     }
 }

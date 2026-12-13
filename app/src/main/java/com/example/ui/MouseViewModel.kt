@@ -98,6 +98,8 @@ class MouseViewModel(application: Application) : AndroidViewModel(application) {
     private var textToSpeech: TextToSpeech? = null
     private var activeGenerationJob: Job? = null
     private var activeResearchJob: Job? = null
+    private var activeMessagesJob: Job? = null
+    private var observedConversationId: String? = null
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
@@ -161,15 +163,17 @@ class MouseViewModel(application: Application) : AndroidViewModel(application) {
         // Observe conversations
         viewModelScope.launch {
             database.conversationDao().getAllConversations().collectLatest { convs ->
+                var newlyActiveId = ""
                 _uiState.update { current ->
                     val activeId = if (current.activeConversationId.isNotBlank() && convs.any { it.id == current.activeConversationId }) {
                         current.activeConversationId
                     } else {
                         convs.firstOrNull()?.id ?: createNewConversationDirect()
                     }
+                    newlyActiveId = activeId
                     current.copy(conversations = convs, activeConversationId = activeId)
                 }
-                observeActiveMessages()
+                observeActiveMessages(forceRestart = false, targetConversationId = newlyActiveId)
             }
         }
 
@@ -267,12 +271,22 @@ class MouseViewModel(application: Application) : AndroidViewModel(application) {
         refreshHardwareAndTelemetry()
     }
 
-    private fun observeActiveMessages() {
-        val activeId = _uiState.value.activeConversationId
+    private fun observeActiveMessages(
+        forceRestart: Boolean = true,
+        targetConversationId: String = _uiState.value.activeConversationId
+    ) {
+        val activeId = targetConversationId.ifBlank { _uiState.value.activeConversationId }
         if (activeId.isBlank()) return
-        viewModelScope.launch {
+        if (!forceRestart && observedConversationId == activeId && activeMessagesJob?.isActive == true) {
+            return
+        }
+        observedConversationId = activeId
+        activeMessagesJob?.cancel()
+        activeMessagesJob = viewModelScope.launch {
             database.messageDao().getMessagesForConversation(activeId).collectLatest { msgs ->
-                _uiState.update { it.copy(messages = msgs) }
+                if (_uiState.value.activeConversationId == activeId) {
+                    _uiState.update { it.copy(messages = msgs) }
+                }
             }
         }
     }
@@ -307,14 +321,27 @@ class MouseViewModel(application: Application) : AndroidViewModel(application) {
                     title = "Conversation ${System.currentTimeMillis() % 10000}"
                 )
             )
-            _uiState.update { it.copy(activeConversationId = newId, currentScreen = MouseScreen.CHAT) }
-            observeActiveMessages()
+            _uiState.update {
+                it.copy(
+                    activeConversationId = newId,
+                    messages = emptyList(),
+                    streamingAssistantText = null,
+                    currentScreen = MouseScreen.CHAT
+                )
+            }
+            observeActiveMessages(forceRestart = true, targetConversationId = newId)
         }
     }
 
     fun switchConversation(conversationId: String) {
-        _uiState.update { it.copy(activeConversationId = conversationId, currentScreen = MouseScreen.CHAT) }
-        observeActiveMessages()
+        _uiState.update {
+            it.copy(
+                activeConversationId = conversationId,
+                streamingAssistantText = null,
+                currentScreen = MouseScreen.CHAT
+            )
+        }
+        observeActiveMessages(forceRestart = true, targetConversationId = conversationId)
     }
 
     fun deleteConversation(id: String) {
@@ -401,7 +428,7 @@ class MouseViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
-                val (maxTokens, temperature, _) = readAiModelInferenceConfig()
+                val (maxTokens, temperature, contextSize) = readAiModelInferenceConfig()
                 mouseEngine.processUserMessageStreaming(
                     conversationId = convId,
                     userText = text,
@@ -410,7 +437,8 @@ class MouseViewModel(application: Application) : AndroidViewModel(application) {
                     externalSources = externalSources,
                     usedLiveWeb = usedLiveWeb,
                     maxTokens = maxTokens,
-                    temperature = temperature
+                    temperature = temperature,
+                    contextSize = contextSize
                 ).collect { event ->
                     when (event) {
                         is StreamingGenerationEvent.Token -> {
@@ -447,7 +475,11 @@ class MouseViewModel(application: Application) : AndroidViewModel(application) {
 
     fun cancelGeneration() {
         mouseEngine.cancelActiveGeneration()
-        activeGenerationJob?.cancel()
+        // If native runtime is actively generating, let cooperative cancellation flush partial output cleanly;
+        // otherwise cancel the orchestration coroutine (e.g., during pre-inference web research).
+        if (!mouseEngine.localProvider.runtime.isActivelyGenerating) {
+            activeGenerationJob?.cancel()
+        }
         showToast("Stopping ATLAS Core generation...")
     }
 
@@ -837,6 +869,66 @@ class MouseViewModel(application: Application) : AndroidViewModel(application) {
         return backupRestoreService.createBackupJson()
     }
 
+    suspend fun exportActiveConversationBackupJson(): String {
+        val activeId = _uiState.value.activeConversationId
+            .ifBlank { database.conversationDao().getAllConversationsList().firstOrNull()?.id.orEmpty() }
+        require(activeId.isNotBlank()) { "No active conversation available to back up." }
+        return backupRestoreService.createConversationBackupJson(activeId)
+    }
+
+    fun suggestedActiveConversationBackupFileName(): String {
+        return BackupRestoreService.suggestedConversationBackupFileName()
+    }
+
+    suspend fun checkSafUriHasExistingContent(uri: Uri): Boolean = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        val resolver = getApplication<Application>().contentResolver
+        try {
+            resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (idx >= 0 && !cursor.isNull(idx)) {
+                        val size = cursor.getLong(idx)
+                        if (size > 0L) return@withContext true
+                    }
+                }
+            }
+            resolver.openInputStream(uri)?.use { stream ->
+                val firstByte = stream.read()
+                if (firstByte != -1) return@withContext true
+            }
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    suspend fun writeTextToSafUri(uri: Uri, content: String): Boolean = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        try {
+            val resolver = getApplication<Application>().contentResolver
+            val stream = resolver.openOutputStream(uri, "wt")
+                ?: resolver.openOutputStream(uri)
+                ?: return@withContext false
+            stream.bufferedWriter(Charsets.UTF_8).use { writer ->
+                writer.write(content)
+                writer.flush()
+            }
+            true
+        } catch (e: Exception) {
+            showToast("Failed to save JSON file: ${e.localizedMessage}")
+            false
+        }
+    }
+
+    suspend fun readTextFromSafUri(uri: Uri): String? = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        try {
+            val resolver = getApplication<Application>().contentResolver
+            resolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+        } catch (e: Exception) {
+            showToast("Failed to read JSON file: ${e.localizedMessage}")
+            null
+        }
+    }
+
     suspend fun inspectBackupJson(json: String): BackupMetadata? {
         return backupRestoreService.inspectBackup(json)
     }
@@ -844,7 +936,7 @@ class MouseViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun restoreBackup(json: String, clearExisting: Boolean): Boolean {
         val success = backupRestoreService.restoreFromJson(json, clearExisting)
         if (success) {
-            showToast("Archive restored successfully (v2 verified)")
+            showToast("Backup restored successfully")
             refreshHardwareAndTelemetry()
         } else {
             showToast("Restore failed: invalid schema or checksum mismatch")

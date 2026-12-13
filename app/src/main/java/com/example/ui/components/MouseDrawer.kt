@@ -103,7 +103,8 @@ fun MouseDrawer(
     onNewConversation: () -> Unit,
     onSelectConversation: (String) -> Unit,
     onDeleteConversation: (String) -> Unit,
-    onCloseDrawer: () -> Unit
+    onCloseDrawer: () -> Unit,
+    onBackupActiveConversation: (() -> Unit)? = null
 ) {
     ModalDrawerSheet(
         modifier = Modifier
@@ -128,7 +129,13 @@ fun MouseDrawer(
                 onSelectConversation(id)
                 onCloseDrawer()
             },
-            onDeleteConversation = onDeleteConversation
+            onDeleteConversation = onDeleteConversation,
+            onBackupActiveConversation = onBackupActiveConversation?.let { backup ->
+                {
+                    backup()
+                    onCloseDrawer()
+                }
+            }
         )
     }
 }
@@ -139,7 +146,8 @@ fun AtlasPermanentSidebar(
     onNavigate: (MouseScreen) -> Unit,
     onNewConversation: () -> Unit,
     onSelectConversation: (String) -> Unit,
-    onDeleteConversation: (String) -> Unit
+    onDeleteConversation: (String) -> Unit,
+    onBackupActiveConversation: (() -> Unit)? = null
 ) {
     PermanentDrawerSheet(
         modifier = Modifier.width(300.dp),
@@ -151,7 +159,8 @@ fun AtlasPermanentSidebar(
             onNavigate = onNavigate,
             onNewConversation = onNewConversation,
             onSelectConversation = onSelectConversation,
-            onDeleteConversation = onDeleteConversation
+            onDeleteConversation = onDeleteConversation,
+            onBackupActiveConversation = onBackupActiveConversation
         )
     }
 }
@@ -162,7 +171,8 @@ fun AtlasNavigationContent(
     onNavigate: (MouseScreen) -> Unit,
     onNewConversation: () -> Unit,
     onSelectConversation: (String) -> Unit,
-    onDeleteConversation: (String) -> Unit
+    onDeleteConversation: (String) -> Unit,
+    onBackupActiveConversation: (() -> Unit)? = null
 ) {
     var workspaceExpanded by rememberSaveable { mutableStateOf(true) }
     var systemExpanded by rememberSaveable { mutableStateOf(false) }
@@ -387,6 +397,32 @@ fun AtlasNavigationContent(
                         }
                     }
                 }
+            }
+        }
+
+        if (onBackupActiveConversation != null && uiState.activeConversationId.isNotBlank()) {
+            Spacer(modifier = Modifier.height(6.dp))
+            androidx.compose.material3.OutlinedButton(
+                onClick = onBackupActiveConversation,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("drawer_backup_conversation_button"),
+                shape = RoundedCornerShape(10.dp),
+                border = androidx.compose.foundation.BorderStroke(1.dp, BorderSubtle)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Backup,
+                    contentDescription = "Backup Conversation",
+                    tint = CyanPrimary,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Backup Conversation (.json)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = CyanPrimary
+                )
             }
         }
 
