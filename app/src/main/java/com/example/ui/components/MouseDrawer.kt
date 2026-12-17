@@ -385,8 +385,7 @@ fun AtlasNavigationContent(
                     )
                     if (uiState.conversations.size > 1) {
                         IconButton(
-                            onClick = { onDeleteConversation(conv.id) },
-                            modifier = Modifier.size(28.dp)
+                            onClick = { onDeleteConversation(conv.id) }
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Delete,

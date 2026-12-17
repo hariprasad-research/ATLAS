@@ -264,7 +264,7 @@ fun KnowledgeCard(knowledge: KnowledgeEntity, onDelete: () -> Unit) {
                         )
                     }
                 }
-                IconButton(onClick = onDelete, modifier = Modifier.size(28.dp)) {
+                IconButton(onClick = onDelete) {
                     Icon(Icons.Default.Delete, contentDescription = "Delete", tint = TextMuted, modifier = Modifier.size(16.dp))
                 }
             }

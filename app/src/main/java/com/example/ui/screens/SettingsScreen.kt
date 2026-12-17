@@ -137,7 +137,7 @@ fun SettingsScreen(
                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, letterSpacing = 1.sp),
                 color = CyanPrimary
             )
-            IconButton(onClick = onRefreshHardware, modifier = Modifier.size(32.dp)) {
+            IconButton(onClick = onRefreshHardware) {
                 Icon(Icons.Default.Refresh, contentDescription = "Refresh Hardware", tint = CyanPrimary, modifier = Modifier.size(18.dp))
             }
         }

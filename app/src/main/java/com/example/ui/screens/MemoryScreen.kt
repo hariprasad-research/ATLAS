@@ -252,7 +252,7 @@ fun MemoryItemCard(memory: MemoryEntity, onDelete: () -> Unit) {
                     color = AmberSecondary
                 )
             }
-            IconButton(onClick = onDelete, modifier = Modifier.size(32.dp).testTag("delete_memory_${memory.key}")) {
+            IconButton(onClick = onDelete, modifier = Modifier.testTag("delete_memory_${memory.key}")) {
                 Icon(Icons.Default.Delete, contentDescription = "Forget", tint = TextMuted, modifier = Modifier.size(18.dp))
             }
         }

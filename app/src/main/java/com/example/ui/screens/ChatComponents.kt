@@ -46,6 +46,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -241,6 +242,7 @@ internal fun ChatModeSelectorBar(
                 val liveOn = uiState.liveWebResearchEnabled && webAllowed
                 Box(
                     modifier = Modifier
+                        .minimumInteractiveComponentSize()
                         .defaultMinSize(minHeight = 32.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .clickable(enabled = webAllowed) {

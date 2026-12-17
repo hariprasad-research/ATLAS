@@ -54,14 +54,31 @@ class CoreGovernanceController(
             var alertMsg: String? = null
 
             if (persistedManifests.isEmpty()) {
-                mergedManifests = defaults.map { signManifest(it, now) }.toMutableList()
+                var keystoreUnavailableReason: String? = null
+                mergedManifests = defaults.map { def ->
+                    val (signed, err) = trySignManifest(def, now)
+                    if (err != null && keystoreUnavailableReason == null) {
+                        keystoreUnavailableReason = err
+                    }
+                    signed
+                }.toMutableList()
                 saveManifestsToDb(mergedManifests)
-                recordAudit(
-                    action = "CORE_GOVERNANCE_INITIALIZED",
-                    status = "AUTHORIZED",
-                    details = "Registered 10 Hard Core and 9 Soft Core manifests with HMAC-SHA256 verification.",
-                    operatingMode = autonomyController.mode.value.name
-                )
+                if (keystoreUnavailableReason != null) {
+                    alertMsg = "Hardware Keystore unavailable ($keystoreUnavailableReason). Core integrity signing degraded (fail-closed)."
+                    recordAudit(
+                        action = "CORE_KEYSTORE_UNAVAILABLE",
+                        status = "BLOCKED",
+                        details = alertMsg,
+                        operatingMode = autonomyController.mode.value.name
+                    )
+                } else {
+                    recordAudit(
+                        action = "CORE_GOVERNANCE_INITIALIZED",
+                        status = "AUTHORIZED",
+                        details = "Registered 10 Hard Core and 9 Soft Core manifests with HMAC-SHA256 verification.",
+                        operatingMode = autonomyController.mode.value.name
+                    )
+                }
             } else {
                 val persistedMap = persistedManifests.associateBy { it.componentId }
                 val verifiedList = mutableListOf<CoreComponentManifest>()
@@ -70,9 +87,11 @@ class CoreGovernanceController(
                 for (def in defaults) {
                     val existing = persistedMap[def.componentId]
                     if (existing == null) {
-                        val signedNew = signManifest(def, now)
+                        val (signedNew, _) = trySignManifest(def, now)
                         verifiedList.add(signedNew)
-                        if (def.classification == CoreLayer.HARD_CORE) {
+                        if (def.classification == CoreLayer.HARD_CORE ||
+                            signedNew.integrityStatus == IntegrityStatus.TAMPERED_OR_INVALID
+                        ) {
                             tamperedIds.add(def.componentId)
                         }
                     } else {
@@ -535,7 +554,7 @@ class CoreGovernanceController(
                 if (currentManifest.classification == CoreLayer.SOFT_CORE) {
                     runCatching { syncSoftCoreConfigToPreferences(currentManifest.componentId, prevConfig) }
                 }
-                val recoveredManifest = signManifest(
+                val (recoveredManifest, _) = trySignManifest(
                     currentManifest.copy(
                         currentVersion = prevVersion,
                         configSnapshotJson = prevConfig,
@@ -652,7 +671,7 @@ class CoreGovernanceController(
                 operatingMode = autonomyController.mode.value.name
             )
 
-            val restored = signManifest(
+            val (restored, _) = trySignManifest(
                 target.copy(
                     currentVersion = prevVersion,
                     previousVersion = null,
@@ -723,7 +742,7 @@ class CoreGovernanceController(
 
             val manifests = _snapshot.value.manifests.map { manifest ->
                 if (manifest.componentId == "hc_emergency_stop") {
-                    signManifest(
+                    trySignManifest(
                         manifest.copy(
                             configSnapshotJson = JSONObject().apply {
                                 put("engaged", true)
@@ -735,7 +754,7 @@ class CoreGovernanceController(
                             lastAuditId = auditId
                         ),
                         now
-                    )
+                    ).first
                 } else manifest
             }
             saveManifestsToDb(manifests)
@@ -781,7 +800,7 @@ class CoreGovernanceController(
 
             val manifests = _snapshot.value.manifests.map { manifest ->
                 if (manifest.componentId == "hc_emergency_stop") {
-                    signManifest(
+                    trySignManifest(
                         manifest.copy(
                             configSnapshotJson = JSONObject().apply {
                                 put("engaged", false)
@@ -792,7 +811,7 @@ class CoreGovernanceController(
                             lastAuditId = auditId
                         ),
                         now
-                    )
+                    ).first
                 } else manifest
             }
             saveManifestsToDb(manifests)
@@ -966,6 +985,20 @@ class CoreGovernanceController(
             hmacTag = hmac,
             lastVerifiedAt = timestamp
         )
+    }
+
+    private fun trySignManifest(manifest: CoreComponentManifest, timestamp: Long): Pair<CoreComponentManifest, String?> {
+        return try {
+            signManifest(manifest, timestamp) to null
+        } catch (t: Throwable) {
+            val sha = sha256Hex(manifest.configSnapshotJson)
+            manifest.copy(
+                configSha256 = sha,
+                hmacTag = "",
+                integrityStatus = IntegrityStatus.TAMPERED_OR_INVALID,
+                lastVerifiedAt = timestamp
+            ) to (t.message ?: t.javaClass.simpleName)
+        }
     }
 
     private fun canonicalPayload(m: CoreComponentManifest): String {

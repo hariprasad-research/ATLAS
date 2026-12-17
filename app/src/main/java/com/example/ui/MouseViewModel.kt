@@ -11,6 +11,7 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.MouseEngine
@@ -60,6 +61,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.UUID
 
@@ -103,26 +105,48 @@ class MouseViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
-            AppDatabase.syncLegacyPreferencesToRoom(application, database)
-            coreGovernanceController.initialize()
-            val autoLoadPref = dataContainer.auditAndPreferences
-                .getPreference("auto_load_core_model")?.prefValue != "false"
-            _uiState.update { it.copy(autoLoadCoreModel = autoLoadPref) }
+            try {
+                AppDatabase.syncLegacyPreferencesToRoom(application, database)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w("MouseViewModel", "Legacy preference sync failed: ${t.message}", t)
+            }
 
-            // Auto-provision and load built-in ATLAS Core GGUF model on real devices/emulators
-            if (!Build.FINGERPRINT.equals("robolectric", ignoreCase = true)) {
-                val modelManager = mouseEngine.localProvider.modelManager
-                if (autoLoadPref && modelManager.hasLoadableModelSource() && modelManager.runtime.isNativeAbiSupported()) {
-                    val (compatOk, _) = modelManager.checkHardwareCompatibility()
-                    val (_, _, preferredCtx) = readAiModelInferenceConfig()
-                    if (compatOk) {
-                        modelManager.loadBuiltInModel(preferredContextSize = preferredCtx)
+            try {
+                coreGovernanceController.initialize()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.e("MouseViewModel", "Core Governance initialization failed: ${t.message}", t)
+                showToast("Core Governance alert: ${t.localizedMessage ?: t.javaClass.simpleName}")
+            }
+
+            try {
+                val autoLoadPref = dataContainer.auditAndPreferences
+                    .getPreference("auto_load_core_model")?.prefValue != "false"
+                _uiState.update { it.copy(autoLoadCoreModel = autoLoadPref) }
+
+                // Auto-provision and load built-in ATLAS Core GGUF model on real devices/emulators
+                if (!Build.FINGERPRINT.equals("robolectric", ignoreCase = true)) {
+                    val modelManager = mouseEngine.localProvider.modelManager
+                    if (autoLoadPref && modelManager.hasLoadableModelSource() && modelManager.runtime.isNativeAbiSupported()) {
+                        val (compatOk, _) = modelManager.checkHardwareCompatibility()
+                        val (_, _, preferredCtx) = readAiModelInferenceConfig()
+                        if (compatOk) {
+                            modelManager.loadBuiltInModel(preferredContextSize = preferredCtx)
+                        } else {
+                            modelManager.ensureModelProvisioned(verifyHash = true)
+                        }
                     } else {
-                        modelManager.ensureModelProvisioned(verifyHash = true)
+                        modelManager.recheckModelAvailability()
                     }
-                } else {
-                    modelManager.recheckModelAvailability()
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.e("MouseViewModel", "ATLAS Core startup failed: ${t.message}", t)
+                showToast("ATLAS Core startup error: ${t.localizedMessage ?: t.javaClass.simpleName}")
             }
         }
 
@@ -163,12 +187,31 @@ class MouseViewModel(application: Application) : AndroidViewModel(application) {
         // Observe conversations
         viewModelScope.launch {
             database.conversationDao().getAllConversations().collectLatest { convs ->
+                if (convs.isEmpty()) {
+                    AppDatabase.awaitInitialSeed()
+                    val countAfterSeed = withContext(Dispatchers.IO) {
+                        database.conversationDao().countConversations()
+                    }
+                    if (countAfterSeed == 0) {
+                        val fallbackId = UUID.randomUUID().toString()
+                        withContext(Dispatchers.IO) {
+                            database.conversationDao().insertConversation(
+                                ConversationEntity(
+                                    id = fallbackId,
+                                    title = "Session ${System.currentTimeMillis() % 10000}"
+                                )
+                            )
+                        }
+                    }
+                    return@collectLatest
+                }
+
                 var newlyActiveId = ""
                 _uiState.update { current ->
                     val activeId = if (current.activeConversationId.isNotBlank() && convs.any { it.id == current.activeConversationId }) {
                         current.activeConversationId
                     } else {
-                        convs.firstOrNull()?.id ?: createNewConversationDirect()
+                        convs.first().id
                     }
                     newlyActiveId = activeId
                     current.copy(conversations = convs, activeConversationId = activeId)
@@ -291,19 +334,6 @@ class MouseViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun createNewConversationDirect(): String {
-        val newId = UUID.randomUUID().toString()
-        viewModelScope.launch(Dispatchers.IO) {
-            database.conversationDao().insertConversation(
-                ConversationEntity(
-                    id = newId,
-                    title = "Session ${System.currentTimeMillis() % 10000}"
-                )
-            )
-        }
-        return newId
-    }
-
     fun navigateTo(screen: MouseScreen) {
         _uiState.update { it.copy(currentScreen = screen) }
     }
@@ -373,23 +403,37 @@ class MouseViewModel(application: Application) : AndroidViewModel(application) {
         val text = _uiState.value.inputText.trim()
         if (text.isBlank() || _uiState.value.isGenerating) return
 
-        val convId = _uiState.value.activeConversationId.ifBlank {
-            createNewConversationDirect()
-        }
+        val existingConvId = _uiState.value.activeConversationId
+        val needsCreation = existingConvId.isBlank()
+        val convId = if (needsCreation) UUID.randomUUID().toString() else existingConvId
         val activeMode = _uiState.value.interactionMode
         val proposal = PersonalProfileExtractor.detectProfileProposal(text)
 
         _uiState.update {
             it.copy(
+                activeConversationId = convId,
                 inputText = "",
                 isGenerating = true,
                 streamingAssistantText = "",
                 pendingProfileProposal = proposal ?: it.pendingProfileProposal
             )
         }
+        if (needsCreation) {
+            observeActiveMessages(forceRestart = true, targetConversationId = convId)
+        }
 
         activeGenerationJob = viewModelScope.launch {
             try {
+                if (needsCreation) {
+                    withContext(Dispatchers.IO) {
+                        database.conversationDao().insertConversation(
+                            ConversationEntity(
+                                id = convId,
+                                title = "Session ${System.currentTimeMillis() % 10000}"
+                            )
+                        )
+                    }
+                }
                 val explicitWebCue = ResearchService.hasExplicitWebOrUrlCue(text)
                 val shouldCheckWeb = activeMode == InteractionMode.SEARCH &&
                     (_uiState.value.liveWebResearchEnabled || explicitWebCue)
@@ -771,10 +815,16 @@ class MouseViewModel(application: Application) : AndroidViewModel(application) {
     // Hardware & Telemetry
     fun refreshHardwareAndTelemetry() {
         viewModelScope.launch(Dispatchers.IO) {
-            mouseEngine.localProvider.modelManager.recheckModelAvailability()
-            val audit = mouseEngine.localProvider.auditHardware()
-            val telemetry = deviceControlService.getTelemetry()
-            _uiState.update { it.copy(hardwareAudit = audit, telemetry = telemetry) }
+            try {
+                mouseEngine.localProvider.modelManager.recheckModelAvailability()
+                val audit = mouseEngine.localProvider.auditHardware()
+                val telemetry = deviceControlService.getTelemetry()
+                _uiState.update { it.copy(hardwareAudit = audit, telemetry = telemetry) }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w("MouseViewModel", "Hardware/telemetry refresh failed: ${t.message}", t)
+            }
         }
     }
 

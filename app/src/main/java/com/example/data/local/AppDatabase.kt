@@ -33,8 +33,10 @@ import com.example.data.local.entities.ResearchEntity
 import com.example.data.local.entities.SecurityAuditEntity
 import com.example.data.local.entities.ToolConnectionEntity
 import com.example.data.local.entities.ToolExecutionLogEntity
+import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.util.UUID
 
@@ -78,6 +80,13 @@ abstract class AppDatabase : RoomDatabase() {
 
         @Volatile
         private var INSTANCE: AppDatabase? = null
+
+        @Volatile
+        private var pendingSeedJob: Job? = null
+
+        suspend fun awaitInitialSeed() {
+            pendingSeedJob?.join()
+        }
 
         val MIGRATION_1_2: Migration = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
@@ -332,6 +341,8 @@ abstract class AppDatabase : RoomDatabase() {
 
         @Synchronized
         fun closeAndResetInstance() {
+            pendingSeedJob?.cancel()
+            pendingSeedJob = null
             INSTANCE?.close()
             INSTANCE = null
         }
@@ -421,8 +432,12 @@ abstract class AppDatabase : RoomDatabase() {
             override fun onCreate(db: SupportSQLiteDatabase) {
                 super.onCreate(db)
                 INSTANCE?.let { database ->
-                    CoroutineScope(Dispatchers.IO).launch {
-                        seedInitialData(database)
+                    pendingSeedJob = CoroutineScope(Dispatchers.IO).launch {
+                        try {
+                            seedInitialData(database)
+                        } catch (t: Throwable) {
+                            Log.e("AppDatabase", "Initial database seed failed: ${t.message}", t)
+                        }
                     }
                 }
             }
